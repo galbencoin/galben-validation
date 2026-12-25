@@ -1,0 +1,215 @@
+// Package validation checks candidates against an immutable parent. Fork
+// choice and durable storage are separate from local consensus validation.
+package validation
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/identity"
+	"galben.org/node/internal/poas/asr"
+	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/transaction"
+)
+
+type Status uint8
+
+const (
+	Invalid Status = iota
+	Valid
+	MissingContext
+	PendingValidation
+	PendingActivation
+	PendingFunding
+	Duplicate
+	ResourceLimit
+)
+
+type Result struct {
+	Status  Status
+	Err     error
+	changes *state.ChangeSet
+}
+
+func (r Result) View() *state.View {
+	if r.changes == nil {
+		return nil
+	}
+	return r.changes.Result()
+}
+
+func failure(err error) Result {
+	if errors.Is(err, state.ErrContext) {
+		return Result{Status: MissingContext, Err: err}
+	}
+	return Result{Status: Invalid, Err: err}
+}
+
+type Limits struct {
+	MaxConcurrentBlockValidations, MaxSignatureWorkers int
+	MaxPendingBlocks, MaxFutureBlocks                  int
+	MaxPendingBlocksMemory                             uint64
+}
+
+func DefaultLimits() Limits { return Limits{2, runtime.GOMAXPROCS(0), 128, 128, 512 << 20} }
+
+type Validator struct {
+	limits                Limits
+	slots, signatureSlots chan struct{}
+}
+
+func New(l Limits) (*Validator, error) {
+	if l.MaxConcurrentBlockValidations < 1 || l.MaxSignatureWorkers < 1 || l.MaxPendingBlocks < 1 || l.MaxFutureBlocks < 1 || l.MaxPendingBlocksMemory == 0 {
+		return nil, errors.New("invalid validation limits")
+	}
+	return &Validator{l, make(chan struct{}, l.MaxConcurrentBlockValidations), make(chan struct{}, l.MaxSignatureWorkers)}, nil
+}
+
+// ValidateBytes gates deserialization as well as validation.
+func (v *Validator) ValidateBytes(parent *state.View, raw []byte, now uint64) Result {
+	v.slots <- struct{}{}
+	defer func() { <-v.slots }()
+	var b block.Block
+	if err := b.UnmarshalBinary(raw); err != nil {
+		return failure(err)
+	}
+	return v.validate(parent, &b, now)
+}
+
+// ValidateBlock requires that the caller not mutate b during the call.
+func (v *Validator) ValidateBlock(parent *state.View, b *block.Block, now uint64) Result {
+	v.slots <- struct{}{}
+	defer func() { <-v.slots }()
+	return v.validate(parent, b, now)
+}
+
+func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Result {
+	if b == nil || b.Header.Version != block.Version || b.Header.Height == 0 {
+		return failure(block.ErrFormat)
+	}
+	if err := b.CheckBody(); err != nil {
+		return failure(err)
+	}
+	h := &b.Header
+	if parent == nil || h.PreviousBlockHash != parent.Tip() {
+		return failure(state.ErrContext)
+	}
+	if parent.Height() == math.MaxUint64 || h.Height != parent.Height()+1 {
+		return failure(state.ErrParent)
+	}
+	prev, ok := parent.Header(parent.Height())
+	if !ok {
+		return failure(state.ErrContext)
+	}
+	branch, err := parent.Ancestors()
+	if err != nil {
+		return failure(err)
+	}
+	if err := asr.CheckWindow(h.Height, h.PreviousBlockHash, branch); err != nil {
+		return failure(err)
+	}
+	if h.FirstBlockHash != branch[0].Hash {
+		return failure(asr.ErrWindow)
+	}
+	timing, err := protocol.BlockInterval(block.MinimumBlockInterval).CheckBlock(h.Timestamp, h.ActivationTimestamp, prev.ActivationTimestamp, now)
+	if err != nil {
+		return failure(err)
+	}
+	if timing == protocol.PendingValidation {
+		return Result{Status: PendingValidation}
+	}
+	cfg := parent.Config()
+	if err := b.CheckPreliminaryPoW(cfg.Consensus); err != nil {
+		return failure(err)
+	}
+	if err := b.Verify(cfg.ChainID); err != nil {
+		return failure(err)
+	}
+	ctx := h.Context(cfg.ChainID)
+	ids := make(map[state.ID]struct{}, len(b.Body))
+	for i, tx := range b.Body {
+		id, err := ctx.Hash(tx)
+		if err != nil {
+			return failure(err)
+		}
+		if _, ok := ids[id]; ok {
+			return failure(fmt.Errorf("entry %d: %w", i, state.ErrDuplicate))
+		}
+		ids[id] = struct{}{}
+	}
+	if err := v.verifyAll(&ctx, b.Body); err != nil {
+		return failure(err)
+	}
+	t, err := parent.Prepare(b)
+	if err != nil {
+		return failure(err)
+	}
+	if err := t.CheckStake(); err != nil {
+		return failure(err)
+	}
+	if err := t.CheckRewards(); err != nil {
+		return failure(err)
+	}
+	if err := cfg.Consensus.Verify(h.Height, t.Fees(), b.Hash, h.PowTarget); err != nil {
+		return failure(err)
+	}
+	proof := asr.Proof{FirstBlockHash: h.FirstBlockHash, ActivityProof: h.ActivityProof}
+	if err := proof.Verify(cfg.ChainID, h.PublicKey, h.Height, h.PreviousBlockHash, branch); err != nil {
+		return failure(err)
+	}
+	changes, err := t.Finish()
+	if err != nil {
+		return failure(err)
+	}
+	status := Valid
+	if timing == protocol.PendingActivation {
+		status = PendingActivation
+	}
+	return Result{Status: status, changes: changes}
+}
+
+func (v *Validator) verify(ctx *transaction.Context, tx transaction.Transaction, key identity.PublicKey) error {
+	v.signatureSlots <- struct{}{}
+	defer func() { <-v.signatureSlots }()
+	return ctx.Verify(tx, key)
+}
+
+// Workers write disjoint error slots. Report the first failing entry in wire order.
+func (v *Validator) verifyAll(ctx *transaction.Context, body block.Body) error {
+	var next atomic.Int64
+	errs := make([]error, len(body))
+	var wg sync.WaitGroup
+	for i := 0; i < min(len(body), v.limits.MaxSignatureWorkers); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				j := int(next.Add(1) - 1)
+				if j >= len(body) {
+					return
+				}
+				switch x := body[j].(type) {
+				case *transaction.Transfer:
+					errs[j] = v.verify(ctx, x, x.SenderPublicKey)
+				case *transaction.BatchTransfer:
+					errs[j] = v.verify(ctx, x, x.SenderPublicKey)
+				case *transaction.StakeDeposit:
+					errs[j] = v.verify(ctx, x, x.SenderPublicKey)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for j, err := range errs {
+		if err != nil {
+			return fmt.Errorf("signature %d: %w", j, err)
+		}
+	}
+	return nil
+}
