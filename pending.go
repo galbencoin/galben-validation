@@ -29,6 +29,7 @@ type entry struct {
 	work              *big.Int
 	claimed           bool
 	expires           uint64
+	releaseHistory    func()
 }
 type reservation struct {
 	hash                        state.Hash
@@ -44,6 +45,7 @@ func (r reservation) live(now uint64) bool {
 // Pending keeps immutable wire frames, not unbounded provisional account trees.
 // Each queue belongs to one network. The clock returns current Unix seconds.
 type Pending struct {
+	protect     func(state.Hash) (func(), error)
 	local       *entry
 	localParent *state.View
 	localResult Result
@@ -176,6 +178,14 @@ func (q *Pending) Stats() (pending, future int, wireBytes uint64) {
 	return len(q.ready), len(q.future), q.used
 }
 
+// SetHistoryProtector installs the storage hook before the queue is used.
+// The hook runs under the queue lock and must not call back into Pending.
+func (q *Pending) SetHistoryProtector(protect func(state.Hash) (func(), error)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.protect = protect
+}
+
 // Submit validates outside the queue lock. Only fully validated blocks can
 // occupy a producer's slot. Future frames have no priority or slot rights.
 func (q *Pending) Submit(parent *state.View, raw []byte) Result {
@@ -237,6 +247,15 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 	if len(q.ready) >= l.MaxPendingBlocks || size > available {
 		return full
 	}
+	// Acquire protection before publishing the slot, including promotions.
+	var release func()
+	if q.protect != nil {
+		var err error
+		release, err = q.protect(k.parent)
+		if err != nil {
+			return Result{Status: MissingContext, Err: err}
+		}
+	}
 	if old != nil {
 		delete(q.future, hash)
 		q.used -= uint64(len(old.raw))
@@ -250,7 +269,7 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 		delete(q.reserved, k)
 	}
 	work := new(big.Int).Sub(r.View().Work(), parent.Work())
-	q.ready[k] = &entry{raw: bytes.Clone(raw), hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work}
+	q.ready[k] = &entry{raw: bytes.Clone(raw), hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work, releaseHistory: release}
 	if local {
 		q.local, q.localParent, q.localResult = q.ready[k], parent, r
 	}
@@ -352,6 +371,10 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if r.Status == Invalid {
+		q.remove(e)
+		return r, nil, false
+	}
 	if q.best(parent.Tip(), q.now()) != e || r.Status != Valid {
 		e.claimed = false
 		return r, nil, false
@@ -362,20 +385,51 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	return r, e.raw, true
 }
 
+// Saved transfers responsibility to the durable intent before publication.
+func (q *Pending) Saved(id state.Hash) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if e.hash == id && e.claimed && e.releaseHistory != nil {
+			e.releaseHistory()
+			e.releaseHistory = nil
+			return
+		}
+	}
+}
+
+func (q *Pending) remove(e *entry) {
+	if e.releaseHistory != nil {
+		e.releaseHistory()
+	}
+	if q.local == e {
+		q.local, q.localParent, q.localResult = nil, nil, Result{}
+	}
+	delete(q.ready, e.owner)
+	delete(q.waits, e.hash)
+	q.used -= uint64(len(e.raw))
+}
+
+// Discard removes a claimed candidate after a permanent failure.
+func (q *Pending) Discard(id state.Hash) {
+	q.finish(id, false)
+}
+
 func (q *Pending) Confirm(id state.Hash) {
+	q.finish(id, true)
+}
+
+func (q *Pending) finish(id state.Hash, delivered bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, e := range q.ready {
 		if e.hash != id || !e.claimed {
 			continue
 		}
-		q.delivered[e.hash] = e.owner.parent
-		if q.local == e {
-			q.local, q.localParent, q.localResult = nil, nil, Result{}
+		if delivered {
+			q.delivered[e.hash] = e.owner.parent
 		}
-		delete(q.ready, e.owner)
-		delete(q.waits, e.hash)
-		q.used -= uint64(len(e.raw))
+		q.remove(e)
 		return
 	}
 }
