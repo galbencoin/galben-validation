@@ -71,6 +71,18 @@ func New(l Limits) (*Validator, error) {
 	return &Validator{l, make(chan struct{}, l.MaxConcurrentBlockValidations), make(chan struct{}, l.MaxSignatureWorkers)}, nil
 }
 
+// CheckStandalone checks the next height and transaction rules without
+// verifying signatures or consulting account state.
+func CheckStandalone(parent *state.View, tx transaction.Transaction, now uint64) error {
+	if parent == nil {
+		return state.ErrContext
+	}
+	if parent.Height() == math.MaxUint64 {
+		return transaction.ErrValidity
+	}
+	return transaction.ValidateStandalone(tx, now, parent.Height()+1)
+}
+
 // ValidateBytes gates deserialization as well as validation.
 func (v *Validator) ValidateBytes(parent *state.View, raw []byte, now uint64) Result {
 	v.slots <- struct{}{}

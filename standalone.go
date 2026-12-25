@@ -1,7 +1,6 @@
 package validation
 
 import (
-	"math"
 	"math/big"
 
 	"galben.org/node/internal/identity"
@@ -12,13 +11,7 @@ import (
 // ValidateTransaction neither reserves funds nor updates either replay history.
 // PendingFunding is advisory: another entry in a candidate may cover the debit.
 func (v *Validator) ValidateTransaction(parent *state.View, tx transaction.Transaction, now uint64) Result {
-	if parent == nil {
-		return failure(state.ErrContext)
-	}
-	if parent.Height() == math.MaxUint64 {
-		return failure(transaction.ErrValidity)
-	}
-	if err := transaction.ValidateStandalone(tx, now, parent.Height()+1); err != nil {
+	if err := CheckStandalone(parent, tx, now); err != nil {
 		return failure(err)
 	}
 	ctx := transaction.Context{ChainID: parent.Config().ChainID}
@@ -36,23 +29,41 @@ func (v *Validator) ValidateTransaction(parent *state.View, tx transaction.Trans
 			cost.Add(cost, r.Amount.Units())
 		}
 	case *transaction.GenesisWithdrawal:
-		if last, ok := parent.WithdrawalHistory(x.RecipientAddress); ok && x.Timestamp <= last.Timestamp {
-			return failure(state.ErrHistory)
-		}
-		n, ok := parent.Reserve(x.GenesisTransactionHash)
-		if !ok || x.Amount.Cmp(n) > 0 {
-			return failure(state.ErrReserve)
-		}
-		return Result{Status: Valid}
+		return CheckWithdrawal(parent, x.RecipientAddress, x.Timestamp, x.GenesisTransactionHash, x.Amount.Units())
 	default:
 		return failure(transaction.ErrFormat)
 	}
 	sender := identity.DeriveAddress(key)
+	return checkTransfer(parent, sender, ts, cost, func() error {
+		return v.verify(&ctx, tx, key)
+	})
+}
+
+// CheckWithdrawal checks the state of a structurally valid withdrawal.
+func CheckWithdrawal(parent *state.View, address state.Address, ts uint64, source state.ID, cost *big.Int) Result {
+	if last, ok := parent.WithdrawalHistory(address); ok && ts <= last.Timestamp {
+		return failure(state.ErrHistory)
+	}
+	n, ok := parent.Reserve(source)
+	if !ok || cost.Cmp(n.Units()) > 0 {
+		return failure(state.ErrReserve)
+	}
+	return Result{Status: Valid}
+}
+
+// CheckTransfer rechecks history and funding for an already verified payment.
+func CheckTransfer(parent *state.View, sender state.Address, ts uint64, cost *big.Int) Result {
+	return checkTransfer(parent, sender, ts, cost, nil)
+}
+
+func checkTransfer(parent *state.View, sender state.Address, ts uint64, cost *big.Int, verify func() error) Result {
 	if last, ok := parent.TransferHistory(sender); ok && ts <= last.Timestamp {
 		return failure(state.ErrHistory)
 	}
-	if err := v.verify(&ctx, tx, key); err != nil {
-		return failure(err)
+	if verify != nil {
+		if err := verify(); err != nil {
+			return failure(err)
+		}
 	}
 	a := parent.Account(sender)
 	// Both version 1 schedules mature at the next height.

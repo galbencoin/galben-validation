@@ -1,10 +1,14 @@
 package validation
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/transaction"
 )
@@ -418,5 +422,334 @@ func TestSweepDuringFuturePromotion(t *testing.T) {
 	q.Confirm(b.Hash)
 	if n, m, used := q.Stats(); n != 0 || m != 0 || used != 0 {
 		t.Fatal(n, m, used)
+	}
+}
+
+func TestLocalPersistenceAdmission(t *testing.T) {
+	f := setup()
+	p := f.initial
+	b := f.candidate(p)
+	raw := must(b.MarshalBinary())
+	now := uint64(299)
+	q := f.v.NewPending(func() uint64 { return now })
+	calls, pins := 0, 0
+	q.SetHistoryProtector(func(parent state.Hash) (func(), error) {
+		pins++
+		return func() { pins-- }, nil
+	})
+	q.SetLocalStore(func(id state.Hash, order uint64, frame []byte) (uint64, error) {
+		calls++
+		if id != b.Hash || order == 0 || len(frame) != len(raw) {
+			t.Fatal("wrong local record")
+		}
+		if calls == 1 {
+			return 0, ErrCapacity
+		}
+		return order, nil
+	}, nil, 0)
+	if r := q.SubmitLocal(p, raw); r.Err != ErrCapacity || r.Status == PendingActivation {
+		t.Fatal("acknowledged failed persistence", r)
+	}
+	if n, m, used := q.Stats(); n+m != 0 || used != 0 || pins != 0 || q.local != nil || q.localParent != nil || q.localResult.View() != nil {
+		t.Fatal("failed write leaked admission")
+	}
+	if r := q.SubmitLocal(p, raw); r.Status != PendingActivation || calls != 2 || pins != 1 {
+		t.Fatal("retry failed", r)
+	}
+	if r := q.SubmitLocal(p, raw); r.Status != Duplicate || calls != 2 {
+		t.Fatal("duplicate rewritten")
+	}
+	other := f
+	other.key = must(identity.GenerateKey())
+	if r := q.Submit(p, must(other.candidate(p).MarshalBinary())); r.Status != PendingActivation || calls != 2 {
+		t.Fatal("remote frame persisted")
+	}
+	now = 300
+	third := f
+	third.key = must(identity.GenerateKey())
+	if r := q.Submit(p, must(third.candidate(p).MarshalBinary())); r.Status != Valid || q.local == nil || q.local.hash != b.Hash {
+		t.Fatal("remote admission displaced the local transition", r)
+	}
+}
+
+func TestLocalRestoreOrder(t *testing.T) {
+	f := setup()
+	p := f.initial
+	first := f.candidate(p)
+	f.key = must(identity.GenerateKey())
+	second := f.candidate(p)
+	q := f.v.NewPending(func() uint64 { return 300 })
+	q.SetLocalStore(func(state.Hash, uint64, []byte) (uint64, error) {
+		t.Fatal("restoration rewrote a record")
+		return 0, nil
+	}, nil, 12)
+	if r := q.RestoreLocal(p, must(second.MarshalBinary()), 12); r.Status != Valid {
+		t.Fatal(r)
+	}
+	if r := q.RestoreLocal(p, must(first.MarshalBinary()), 9); r.Status != Valid {
+		t.Fatal(r)
+	}
+	if r, _, ok := q.Take(p); !ok || r.View().Tip() != first.Hash || q.Arrival().order <= 12 {
+		t.Fatal("arrival order lost")
+	}
+}
+
+func TestTakeFrameOwnership(t *testing.T) {
+	for _, path := range []string{"remote", "local"} {
+		t.Run(path, func(t *testing.T) {
+			f := setup()
+			p := f.initial
+			b := f.candidate(p)
+			original := must(b.MarshalBinary())
+			q := f.v.NewPending(func() uint64 { return 300 })
+			released := 0
+			q.SetHistoryProtector(func(state.Hash) (func(), error) {
+				return func() { released++ }, nil
+			})
+			submit := q.Submit
+			if path == "local" {
+				submit = q.SubmitLocal
+			}
+			if r := submit(p, original); r.Status != Valid {
+				t.Fatal(r)
+			}
+			// Move the clock back after selection but before handoff.
+			calls := 0
+			q.now = func() uint64 {
+				calls++
+				if calls == 1 {
+					return 300
+				}
+				return 299
+			}
+			if r, frame, ok := q.Take(p); ok || frame != nil || r.Status != PendingActivation {
+				t.Fatal("activation changed during claim", r)
+			}
+			q.now = func() uint64 { return 300 }
+			start := make(chan struct{})
+			claims := make(chan []byte, 2)
+			for range 2 {
+				go func() {
+					<-start
+					r, frame, ok := q.Take(p)
+					if ok && r.Status != Valid || ok != (frame != nil) {
+						t.Error("inconsistent claim result")
+					}
+					claims <- frame
+				}()
+			}
+			close(start)
+			frame, other := <-claims, <-claims
+			if frame == nil {
+				frame, other = other, frame
+			}
+			if other != nil || !bytes.Equal(frame, original) {
+				t.Fatal("expected exactly one complete frame")
+			}
+			for i := range frame {
+				frame[i] ^= 0xff
+			}
+			if !bytes.Equal(q.ReadyFrame(b.Hash), original) {
+				t.Fatal("consumer changed the claimed frame")
+			}
+			q.Release(b.Hash)
+			if n, future, used := q.Stats(); n != 1 || future != 0 || used != uint64(len(original)) || released != 0 {
+				t.Fatal("release lost the frame or its protection")
+			}
+			r, retry, ok := q.Take(p)
+			if !ok || r.Status != Valid || !bytes.Equal(retry, original) {
+				t.Fatal("retry did not return the original signed frame")
+			}
+			q.Confirm(b.Hash)
+			q.Confirm(b.Hash)
+			q.Release(b.Hash)
+			if n, future, used := q.Stats(); n != 0 || future != 0 || used != 0 || released != 1 {
+				t.Fatal("confirmation did not release resources exactly once")
+			}
+			if !q.Retire(p.Tip()) || len(q.delivered) != 0 || len(q.waits) != 0 {
+				t.Fatal("retired family retained claim markers")
+			}
+		})
+	}
+}
+
+func TestTakeTransientRevalidation(t *testing.T) {
+	f := setup()
+	p := f.initial
+	b := f.candidate(p)
+	raw := must(b.MarshalBinary())
+	q := f.v.NewPending(func() uint64 { return 300 })
+	if r := q.Submit(p, raw); r.Status != Valid {
+		t.Fatal(r)
+	}
+	e := q.ready[owner(&b.Header)]
+	for _, result := range []Result{failure(state.ErrContext), {Status: PendingValidation}, {Status: PendingActivation}} {
+		e.claimed = true
+		r, ok := q.checkClaim(p.Tip(), e, result)
+		if ok || r.Status != result.Status || e.claimed || !bytes.Equal(q.ReadyFrame(b.Hash), raw) {
+			t.Fatal("transient result consumed the candidate", r)
+		}
+	}
+	if _, frame, ok := q.Take(p); !ok || !bytes.Equal(frame, raw) {
+		t.Fatal("retry failed after transient revalidation")
+	}
+	q.Confirm(b.Hash)
+}
+
+func TestTakeInvalidSibling(t *testing.T) {
+	f := setup()
+	p := f.initial
+	first := f.candidate(p)
+	f.key = must(identity.GenerateKey())
+	second := f.candidate(p)
+	q := f.v.NewPending(func() uint64 { return 300 })
+	drops := 0
+	q.SetLocalStore(nil, func(id state.Hash) error {
+		if id != first.Hash {
+			t.Fatal("discarded the wrong candidate")
+		}
+		drops++
+		if drops == 1 {
+			return ErrCapacity
+		}
+		return nil
+	}, 0)
+	if r := q.SubmitLocal(p, must(first.MarshalBinary())); r.Status != Valid {
+		t.Fatal(r)
+	}
+	if r := q.SubmitLocal(p, must(second.MarshalBinary())); r.Status != Valid {
+		t.Fatal(r)
+	}
+	// Only the second transition is cached. Force the first to fail revalidation.
+	clear(q.ready[owner(&first.Header)].raw)
+	if r, _, ok := q.Take(p); ok || r.Status != MissingContext || r.Err != ErrCapacity || q.ReadySize(first.Hash) == 0 {
+		t.Fatal("failed durable discard lost the candidate", r)
+	}
+	if r, _, ok := q.Take(p); ok || r.Status != Invalid || r.Err == nil || q.ReadySize(first.Hash) != 0 || drops != 2 {
+		t.Fatal("permanent rejection retained the candidate", r)
+	}
+	if r, _, ok := q.Take(p); !ok || r.View().Tip() != second.Hash {
+		t.Fatal("invalid candidate blocked its sibling")
+	}
+	q.Confirm(second.Hash)
+}
+
+func TestRemoteTransitionScope(t *testing.T) {
+	f := setup()
+	g := must(genesis.CreateGenesisBlock(f.id, 0, f.key))
+	wire := must(g.MarshalBinary())
+	net := must(protocol.NewTestNetwork(f.id, g.Hash))
+	net.Consensus.BaseDifficulty = 2
+	p := must(genesis.InitializeGenesisState(net, wire))
+	other := must(genesis.InitializeGenesisState(net, wire))
+	b := f.candidate(p)
+	original := must(b.MarshalBinary())
+	raw := bytes.Clone(original)
+	now := uint64(300)
+	q := f.v.NewPending(func() uint64 { return now })
+	if r := q.Submit(p, raw); r.Status != Valid {
+		t.Fatal(r)
+	}
+	clear(raw)
+	cached := q.localResult.View()
+	if cached == nil {
+		t.Fatal("missing immediate transition")
+	}
+	now = 299
+	if _, _, ok := q.Take(p); ok {
+		t.Fatal("early cached claim")
+	}
+	now = 300
+	r, data, ok := q.Take(p)
+	if !ok || r.View() != cached || !bytes.Equal(data, original) {
+		t.Fatal("snapshot or transition changed")
+	}
+	q.Release(b.Hash)
+	r, data, ok = q.Take(other)
+	if !ok || r.View() == cached || !bytes.Equal(data, original) || !bytes.Equal(r.View().Metadata(), cached.Metadata()) {
+		t.Fatal("transition reused across distinct parent views")
+	}
+	q.Confirm(b.Hash)
+	if q.local != nil || q.localParent != nil || q.localResult.View() != nil {
+		t.Fatal("confirmed remote transition retained")
+	}
+	now = 299
+	q = f.v.NewPending(func() uint64 { return now })
+	if r := q.Submit(p, original); r.Status != PendingActivation || q.localParent != nil {
+		t.Fatal("deferred remote transition retained", r)
+	}
+	now = 300
+	if r, _, ok := q.Take(p); !ok || r.Status != Valid {
+		t.Fatal("deferred claim failed", r)
+	}
+}
+
+func BenchmarkBlockReception(b *testing.B) {
+	f := setup()
+	p := f.initial
+	candidate := f.candidate(p)
+	raw := must(candidate.MarshalBinary())
+	b.Run("decode", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var decoded block.Block
+			if err := decoded.UnmarshalBinary(raw); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("serialize", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := candidate.MarshalBinary(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("validate", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if r := f.v.ValidateBlock(p, candidate, 300); r.Status != Valid {
+				b.Fatal(r)
+			}
+		}
+	})
+	for _, path := range []string{"reference", "remote", "deferred", "local"} {
+		b.Run(path, func(b *testing.B) {
+			b.ReportAllocs()
+			var reused int
+			for b.Loop() {
+				now := uint64(300)
+				q := f.v.NewPending(func() uint64 { return now })
+				submit := q.Submit
+				if path == "local" {
+					submit = q.SubmitLocal
+				}
+				if path == "local" || path == "deferred" {
+					now = 299
+				}
+				if r := submit(p, raw); r.Err != nil {
+					b.Fatal(r)
+				}
+				if path == "reference" {
+					// Original remote path always revalidated at Take.
+					q.local, q.localParent, q.localResult = nil, nil, Result{}
+				}
+				now = 300
+				r, _, ok := q.Take(p)
+				if !ok || r.Status != Valid {
+					b.Fatal(r)
+				}
+				if r.View() == q.localResult.View() {
+					reused++
+				}
+				q.Confirm(candidate.Hash)
+			}
+			// Submit and any cache miss each call ValidateBytes once.
+			passes := float64(2*b.N-reused) / float64(b.N)
+			b.ReportMetric(passes, "decodes/block")
+			b.ReportMetric(passes, "validations/block")
+			b.ReportMetric(float64(reused)/float64(b.N), "reused/block")
+		})
 	}
 }

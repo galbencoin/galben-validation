@@ -30,6 +30,7 @@ type entry struct {
 	claimed           bool
 	expires           uint64
 	releaseHistory    func()
+	local             bool
 }
 type reservation struct {
 	hash                        state.Hash
@@ -46,6 +47,8 @@ func (r reservation) live(now uint64) bool {
 // Each queue belongs to one network. The clock returns current Unix seconds.
 type Pending struct {
 	protect     func(state.Hash) (func(), error)
+	saveLocal   func(state.Hash, uint64, []byte) (uint64, error)
+	dropLocal   func(state.Hash) error
 	local       *entry
 	localParent *state.View
 	localResult Result
@@ -189,15 +192,32 @@ func (q *Pending) SetHistoryProtector(protect func(state.Hash) (func(), error)) 
 // Submit validates outside the queue lock. Only fully validated blocks can
 // occupy a producer's slot. Future frames have no priority or slot rights.
 func (q *Pending) Submit(parent *state.View, raw []byte) Result {
-	return q.submit(parent, raw, false)
+	return q.submit(parent, raw, false, 0)
 }
 
 // SubmitLocal retains at most one validated transition for an exact parent.
 func (q *Pending) SubmitLocal(parent *state.View, raw []byte) Result {
-	return q.submit(parent, raw, true)
+	return q.submit(parent, raw, true, 0)
 }
 
-func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
+// SetLocalStore reserves the recovered sequence range even when a clock
+// rollback delays validation of some entries. Install before accepting work.
+func (q *Pending) SetLocalStore(save func(state.Hash, uint64, []byte) (uint64, error), drop func(state.Hash) error, last uint64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.saveLocal, q.dropLocal = save, drop
+	q.seq = max(q.seq, last)
+}
+
+// RestoreLocal revalidates the signed frame without rewriting its record.
+func (q *Pending) RestoreLocal(parent *state.View, raw []byte, order uint64) Result {
+	if order == 0 {
+		return failure(block.ErrFormat)
+	}
+	return q.submit(parent, raw, true, order)
+}
+
+func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored uint64) Result {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return failure(block.ErrFormat)
 	}
@@ -214,7 +234,10 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 	if seen || (stored != nil && stored.hash == hash) {
 		return Result{Status: Duplicate}
 	}
-	r := q.validator.ValidateBytes(parent, raw, q.now())
+	// Validate the same private snapshot that will back the claim. Neither
+	// the submitter nor the persistence callback owns these bytes.
+	owned := bytes.Clone(raw)
+	r := q.validator.ValidateBytes(parent, owned, q.now())
 	if r.Status == Invalid {
 		q.Cancel(h, hash)
 		return r
@@ -231,10 +254,13 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 	size := uint64(len(raw))
 	full := Result{Status: ResourceLimit, Err: ErrCapacity}
 	if r.Status == PendingValidation {
+		if restored != 0 {
+			return r
+		}
 		if local {
 			return failure(protocol.ErrBeforeParent)
 		}
-		return q.deferFrame(raw, k, hash, h.Timestamp, r)
+		return q.deferFrame(owned, k, hash, h.Timestamp, r, true)
 	}
 	old := q.future[hash]
 	available := l.MaxPendingBlocksMemory - q.used
@@ -256,21 +282,35 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool) Result {
 			return Result{Status: MissingContext, Err: err}
 		}
 	}
+	order := restored
+	if order == 0 {
+		q.seq++
+		order = q.seq
+		if res, ok := q.reserved[k]; ok && res.hash == hash && res.live(q.elapsed()) {
+			order = res.order
+		}
+		if local && q.saveLocal != nil {
+			var err error
+			order, err = q.saveLocal(hash, order, raw)
+			if err != nil {
+				if release != nil {
+					release()
+				}
+				return Result{Status: MissingContext, Err: err}
+			}
+		}
+	}
+	q.seq = max(q.seq, order)
+	delete(q.reserved, k)
 	if old != nil {
 		delete(q.future, hash)
 		q.used -= uint64(len(old.raw))
 	}
-	q.seq++
-	order := q.seq
-	if res, ok := q.reserved[k]; ok {
-		if res.hash == hash && res.live(q.elapsed()) {
-			order = res.order
-		}
-		delete(q.reserved, k)
-	}
 	work := new(big.Int).Sub(r.View().Work(), parent.Work())
-	q.ready[k] = &entry{raw: bytes.Clone(raw), hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work, releaseHistory: release}
-	if local {
+	q.ready[k] = &entry{raw: owned, hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work, releaseHistory: release, local: local}
+	// Share the single transition slot. Local work has priority and
+	// deferred remote blocks never pin a parent while waiting for time.
+	if local || r.Status == Valid && (q.local == nil || !q.local.local) {
 		q.local, q.localParent, q.localResult = q.ready[k], parent, r
 	}
 	q.used += size
@@ -344,8 +384,8 @@ func (q *Pending) best(parent state.Hash, now uint64) *entry {
 	return best
 }
 
-// Take returns a validated eligible sibling and its original bytes.
-// Other siblings remain available as alternatives for the chain selector.
+// Take claims an eligible sibling and returns a caller-owned copy of its
+// signed frame. The queue retains the original until Confirm or Discard.
 func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	if parent == nil {
 		return failure(state.ErrContext), nil, false
@@ -369,20 +409,42 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	} else {
 		r = q.validator.ValidateBytes(parent, e.raw, q.now())
 	}
+	r, ok := q.checkClaim(parent.Tip(), e, r)
+	if !ok {
+		return r, nil, false
+	}
+	// The claimed frame is immutable. Copy it outside the queue lock.
+	return r, bytes.Clone(e.raw), true
+}
+
+func (q *Pending) checkClaim(parent state.Hash, e *entry, r Result) (Result, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.ready[e.owner] != e || !e.claimed {
+		return Result{}, false
+	}
 	if r.Status == Invalid {
+		if e.local && q.dropLocal != nil {
+			if err := q.dropLocal(e.hash); err != nil {
+				e.claimed = false
+				return Result{Status: MissingContext, Err: err}, false
+			}
+		}
 		q.remove(e)
-		return r, nil, false
+		return r, false
 	}
-	if q.best(parent.Tip(), q.now()) != e || r.Status != Valid {
-		e.claimed = false
-		return r, nil, false
+	// Missing context, clock deferrals and changes in sibling priority
+	// release only the claim. They do not invalidate the stored frame.
+	if r.Status == Valid {
+		now := q.now()
+		if now < e.activation {
+			r.Status = PendingActivation
+		} else if q.best(parent, now) == e {
+			return r, true
+		}
 	}
-	if cached {
-		return r, bytes.Clone(e.raw), true
-	}
-	return r, e.raw, true
+	e.claimed = false
+	return r, false
 }
 
 // Saved transfers responsibility to the durable intent before publication.
@@ -507,11 +569,11 @@ func (q *Pending) DeferContext(raw []byte) Result {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.deferFrame(raw, owner(&h), hash, h.Timestamp, Result{Status: MissingContext, Err: state.ErrContext})
+	return q.deferFrame(raw, owner(&h), hash, h.Timestamp, Result{Status: MissingContext, Err: state.ErrContext}, false)
 }
 
 // deferFrame runs with q.mu held. Only the first admission sets the deadline.
-func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp uint64, r Result) Result {
+func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp uint64, r Result, owned bool) Result {
 	if q.future[hash] != nil {
 		return Result{Status: Duplicate}
 	}
@@ -523,7 +585,10 @@ func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp 
 	if r.Status == PendingValidation {
 		lifetime = futureLifetime
 	}
-	q.future[hash] = &entry{raw: bytes.Clone(raw), owner: k, hash: hash, activation: timestamp, expires: q.elapsed() + uint64(lifetime)}
+	if !owned {
+		raw = bytes.Clone(raw)
+	}
+	q.future[hash] = &entry{raw: raw, owner: k, hash: hash, activation: timestamp, expires: q.elapsed() + uint64(lifetime)}
 	q.used += uint64(len(raw))
 	return r
 }
