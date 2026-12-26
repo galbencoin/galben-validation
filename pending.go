@@ -209,6 +209,21 @@ func (q *Pending) SetLocalStore(save func(state.Hash, uint64, []byte) (uint64, e
 	q.seq = max(q.seq, last)
 }
 
+// ReconcileLocal recognizes a durable candidate already in the ready queue.
+// A network retry of the same frame must retain its original local order.
+func (q *Pending) ReconcileLocal(id state.Hash, order uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if e.hash == id {
+			e.local, e.order = true, order
+			q.seq = max(q.seq, order)
+			return true
+		}
+	}
+	return false
+}
+
 // CanRestoreLocal avoids reading a durable frame before queue space is
 // available. RestoreLocal repeats this check under the admission lock.
 func (q *Pending) CanRestoreLocal(id state.Hash, size uint64) bool {
