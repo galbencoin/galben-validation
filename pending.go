@@ -36,16 +36,17 @@ type reservation struct {
 	hash                        state.Hash
 	work                        *big.Int
 	order, received, activation uint64
-	open                        bool
+	timeout                     uint64
 }
 
 func (r reservation) live(now uint64) bool {
-	return r.open && now >= r.received && now-r.received < p2p.BlockReconstructionTimeout*uint64(time.Second)
+	return now >= r.received && now-r.received < r.timeout
 }
 
 // Pending keeps immutable wire frames, not unbounded provisional account trees.
 // Each queue belongs to one network. The clock returns current Unix seconds.
 type Pending struct {
+	timeout       time.Duration
 	protect       func(state.Hash) (func(), error)
 	saveLocal     func(state.Hash, uint64, []byte) (uint64, error)
 	dropLocal     func(state.Hash) error
@@ -68,11 +69,20 @@ type Pending struct {
 }
 
 func (v *Validator) NewPending(now func() uint64) *Pending {
+	return v.NewPendingWithTimeout(now, 0)
+}
+
+func (q *Pending) ReconstructionTimeout() time.Duration { return q.timeout }
+
+func (v *Validator) NewPendingWithTimeout(now func() uint64, timeout time.Duration) *Pending {
+	if timeout <= 0 {
+		timeout = p2p.BlockReconstructionTimeout * time.Second
+	}
 	if now == nil {
 		now = func() uint64 { return uint64(time.Now().Unix()) }
 	}
 	start := time.Now()
-	return &Pending{elapsed: func() uint64 { return uint64(time.Since(start)) }, spent: make(map[producer]bool), families: make(map[state.Hash]uint64),
+	return &Pending{timeout: timeout, elapsed: func() uint64 { return uint64(time.Since(start)) }, spent: make(map[producer]bool), families: make(map[state.Hash]uint64),
 		validator: v, now: now,
 		ready:     make(map[producer]*entry),
 		future:    make(map[state.Hash]*entry),
@@ -117,7 +127,7 @@ func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) boo
 	if err != nil || h.Height == 0 {
 		return false
 	}
-	r := reservation{hash, work, a.order, a.received, h.ActivationTimestamp, true}
+	r := reservation{hash, work, a.order, a.received, h.ActivationTimestamp, uint64(q.timeout)}
 	if !r.live(q.elapsed()) {
 		return false
 	}

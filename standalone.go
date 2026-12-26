@@ -65,10 +65,7 @@ func checkTransfer(parent *state.View, sender state.Address, ts uint64, cost *bi
 			return failure(err)
 		}
 	}
-	a := parent.Account(sender)
-	// Both version 1 schedules mature at the next height.
-	funds := a.AvailableBalance.Units()
-	funds.Add(funds, a.LockedBalance.Units()).Add(funds, a.ImmatureBalance.Units())
+	funds := parent.NextFunds(sender)
 	if funds.Cmp(cost) < 0 {
 		return Result{Status: PendingFunding, Err: state.ErrBalance}
 	}

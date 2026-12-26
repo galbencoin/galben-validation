@@ -761,3 +761,24 @@ func BenchmarkBlockReception(b *testing.B) {
 		})
 	}
 }
+
+func TestCustomPriorityDeadline(t *testing.T) {
+	f := setup()
+	b := f.candidate(f.initial)
+	q := f.v.NewPendingWithTimeout(func() uint64 { return 1 }, 2*time.Second)
+	var elapsed uint64
+	q.elapsed = func() uint64 { return elapsed }
+	a := q.Arrival()
+	elapsed = uint64(2*time.Second - 1)
+	if !q.ReserveArrival(b.Header, b.Hash, a) {
+		t.Fatal("reservation expired early")
+	}
+	elapsed++
+	q.Sweep()
+	if len(q.reserved) != 0 || q.Reserve(b.Header, b.Hash) {
+		t.Fatal("expired reservation survived or was renewed")
+	}
+	if f.v.NewPending(nil).ReconstructionTimeout() != 30*time.Second {
+		t.Fatal("per-queue timeout changed the default")
+	}
+}

@@ -80,7 +80,21 @@ func CheckStandalone(parent *state.View, tx transaction.Transaction, now uint64)
 	if parent.Height() == math.MaxUint64 {
 		return transaction.ErrValidity
 	}
-	return transaction.ValidateStandalone(tx, now, parent.Height()+1)
+	if err := transaction.ValidateStandalone(tx, now, parent.Height()+1); err != nil {
+		return err
+	}
+	r := block.RulesFor(parent.Config())
+	if block.TransactionSize(tx, r) > r.MaxBlockSize-block.MinOrdinaryBlockSize {
+		return transaction.ErrFormat
+	}
+	return nil
+}
+
+func rulesForParent(parent *state.View) block.Rules {
+	if parent == nil {
+		return block.DefaultRules()
+	}
+	return block.RulesFor(parent.Config())
 }
 
 // ValidateBytes gates deserialization as well as validation.
@@ -88,7 +102,7 @@ func (v *Validator) ValidateBytes(parent *state.View, raw []byte, now uint64) Re
 	v.slots <- struct{}{}
 	defer func() { <-v.slots }()
 	var b block.Block
-	if err := b.UnmarshalBinary(raw); err != nil {
+	if err := b.UnmarshalWithRules(raw, rulesForParent(parent)); err != nil {
 		return failure(err)
 	}
 	return v.validate(parent, &b, now)
@@ -105,7 +119,8 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	if b == nil || b.Header.Version != block.Version || b.Header.Height == 0 {
 		return failure(block.ErrFormat)
 	}
-	if err := b.CheckBody(); err != nil {
+	rules := rulesForParent(parent)
+	if err := b.CheckBodyWithRules(rules); err != nil {
 		return failure(err)
 	}
 	h := &b.Header
@@ -123,13 +138,13 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	if err != nil {
 		return failure(err)
 	}
-	if err := asr.CheckWindow(h.Height, h.PreviousBlockHash, branch); err != nil {
+	if err := asr.WindowSize(rules.ASRWindow).CheckWindow(h.Height, h.PreviousBlockHash, branch); err != nil {
 		return failure(err)
 	}
 	if h.FirstBlockHash != branch[0].Hash {
 		return failure(asr.ErrWindow)
 	}
-	timing, err := protocol.BlockInterval(block.MinimumBlockInterval).CheckBlock(h.Timestamp, h.ActivationTimestamp, prev.ActivationTimestamp, now)
+	timing, err := protocol.BlockInterval(rules.MinimumBlockInterval).CheckBlock(h.Timestamp, h.ActivationTimestamp, prev.ActivationTimestamp, now)
 	if err != nil {
 		return failure(err)
 	}
@@ -140,7 +155,7 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	if err := b.CheckPreliminaryPoW(cfg.Consensus); err != nil {
 		return failure(err)
 	}
-	if err := b.Verify(cfg.ChainID); err != nil {
+	if err := b.VerifyWithRules(cfg.ChainID, rules); err != nil {
 		return failure(err)
 	}
 	ctx := h.Context(cfg.ChainID)
@@ -172,7 +187,7 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 		return failure(err)
 	}
 	proof := asr.Proof{FirstBlockHash: h.FirstBlockHash, ActivityProof: h.ActivityProof}
-	if err := proof.Verify(cfg.ChainID, h.PublicKey, h.Height, h.PreviousBlockHash, branch); err != nil {
+	if err := proof.VerifyWindow(asr.WindowSize(rules.ASRWindow), cfg.ChainID, h.PublicKey, h.Height, h.PreviousBlockHash, branch); err != nil {
 		return failure(err)
 	}
 	changes, err := t.Finish()
