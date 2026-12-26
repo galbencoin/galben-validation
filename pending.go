@@ -209,6 +209,28 @@ func (q *Pending) SetLocalStore(save func(state.Hash, uint64, []byte) (uint64, e
 	q.seq = max(q.seq, last)
 }
 
+// CanRestoreLocal avoids reading a durable frame before queue space is
+// available. RestoreLocal repeats this check under the admission lock.
+func (q *Pending) CanRestoreLocal(id state.Hash, size uint64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	used := q.used
+	if old := q.future[id]; old != nil {
+		used -= uint64(len(old.raw))
+	}
+	return q.canRestoreLocal(size, used)
+}
+
+func (q *Pending) canRestoreLocal(size, used uint64) bool {
+	l := q.validator.limits
+	if len(q.ready) >= l.MaxPendingBlocks {
+		return false
+	}
+	// A single inherited frame may exceed the new byte limit. Admit it
+	// alone so a valid durable record cannot become permanently stranded.
+	return used == 0 || used <= l.MaxPendingBlocksMemory && size <= l.MaxPendingBlocksMemory-used
+}
+
 // RestoreLocal revalidates the signed frame without rewriting its record.
 func (q *Pending) RestoreLocal(parent *state.View, raw []byte, order uint64) Result {
 	if order == 0 {
@@ -263,14 +285,18 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		return q.deferFrame(owned, k, hash, h.Timestamp, r, true)
 	}
 	old := q.future[hash]
-	available := l.MaxPendingBlocksMemory - q.used
+	used := q.used
 	if old != nil {
-		available += uint64(len(old.raw))
+		used -= uint64(len(old.raw))
 	}
 	if q.ready[k] != nil {
 		return Result{Status: Duplicate}
 	}
-	if len(q.ready) >= l.MaxPendingBlocks || size > available {
+	if restored != 0 {
+		if !q.canRestoreLocal(size, used) {
+			return full
+		}
+	} else if len(q.ready) >= l.MaxPendingBlocks || used > l.MaxPendingBlocksMemory || size > l.MaxPendingBlocksMemory-used {
 		return full
 	}
 	// Acquire protection before publishing the slot, including promotions.
@@ -578,7 +604,7 @@ func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp 
 		return Result{Status: Duplicate}
 	}
 	l := q.validator.limits
-	if len(q.future) >= l.MaxFutureBlocks || uint64(len(raw)) > l.MaxPendingBlocksMemory-q.used {
+	if len(q.future) >= l.MaxFutureBlocks || q.used > l.MaxPendingBlocksMemory || uint64(len(raw)) > l.MaxPendingBlocksMemory-q.used {
 		return Result{Status: ResourceLimit, Err: ErrCapacity}
 	}
 	lifetime := contextLifetime
