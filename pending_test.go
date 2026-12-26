@@ -300,6 +300,7 @@ func TestLocalTransitionRetry(t *testing.T) {
 	now := uint64(299)
 	q := f.v.NewPending(func() uint64 { return now })
 	raw := must(b.MarshalBinary())
+	original := bytes.Clone(raw)
 	if q.SubmitLocal(f.initial, raw).Status != PendingActivation {
 		t.Fatal("submission")
 	}
@@ -309,13 +310,13 @@ func TestLocalTransitionRetry(t *testing.T) {
 	}
 	now++
 	first, frame, ok := q.Take(f.initial)
-	if !ok || first.View() != q.localResult.View() {
+	if !ok || first.View() != q.localResult.View() || !bytes.Equal(frame, original) {
 		t.Fatal("transition not reused")
 	}
 	frame[0] ^= 1
 	q.Release(b.Hash)
 	again, frame, ok := q.Take(f.initial)
-	if !ok || again.View() != first.View() || frame[0] != b.Hash[0] {
+	if !ok || again.View() != first.View() || !bytes.Equal(frame, original) {
 		t.Fatal("retry changed")
 	}
 	q.Confirm(b.Hash)
@@ -398,6 +399,9 @@ func TestSweepDuringFuturePromotion(t *testing.T) {
 	case <-claimed:
 	case res := <-done:
 		t.Fatal(res)
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("future promotion did not reach validation")
 	}
 	elapsed = uint64(15 * time.Minute)
 	q.Sweep()
@@ -439,7 +443,7 @@ func TestLocalPersistenceAdmission(t *testing.T) {
 	})
 	q.SetLocalStore(func(id state.Hash, order uint64, frame []byte) (uint64, error) {
 		calls++
-		if id != b.Hash || order == 0 || len(frame) != len(raw) {
+		if id != b.Hash || order == 0 || !bytes.Equal(frame, raw) {
 			t.Fatal("wrong local record")
 		}
 		if calls == 1 {
