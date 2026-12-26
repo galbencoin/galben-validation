@@ -3,6 +3,8 @@ package validation
 import (
 	"testing"
 
+	"galben.org/node/internal/block"
+
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/transaction"
 )
@@ -15,12 +17,13 @@ func TestFullFeeWindow(t *testing.T) {
 	f := setup()
 	a := must(NewActive(f.initial))
 	address := identity.DeriveAddress(f.key.PublicKey())
+	f.reward = address
 	var firstHash [64]byte
 	for h := uint64(1); h <= 2017; h++ {
 		p := a.Snapshot()
 		var extra []transaction.Transaction
 		if h == 1 {
-			extra = append(extra, f.withdrawal(0, 2016, address, "100"))
+			extra = append(extra, f.withdrawal(0, 2016, address, "1"))
 		}
 		if h >= 11 {
 			stake := must(transaction.NewStakeDeposit(f.key.PublicKey(), amount("5"), amount("0.0001")))
@@ -40,8 +43,8 @@ func TestFullFeeWindow(t *testing.T) {
 		if h == 2017 && b.Body[0].(*transaction.BlockSubsidy).Amount != amount("9.99995") {
 			t.Fatal("median discount")
 		}
-		r := f.v.ValidateBlock(p, b, h*300)
-		if r.Status != Valid || a.ApplyBlock(r, h*300) != nil {
+		r := f.v.ValidateBlock(p, b, h*block.MinimumBlockInterval)
+		if r.Status != Valid || a.ApplyBlock(r, h*block.MinimumBlockInterval) != nil {
 			t.Fatal(h, r)
 		}
 		if h > 10 {

@@ -33,9 +33,9 @@ func TestStandaloneTransactionResults(t *testing.T) {
 	sender := identity.DeriveAddress(f.key.PublicKey())
 	dest := identity.Address{2}
 	ctx := transaction.Context{ChainID: f.id}
-	tx := must(transaction.NewTransfer(0, 10, f.key.PublicKey(), recipient(dest, "1"), amount("0.0001")))
-	batch := must(transaction.NewBatchTransfer(0, 10, f.key.PublicKey(), []transaction.Recipient{recipient(dest, "1"), recipient(identity.Address{3}, "1")}, amount("0.0001")))
-	wd := f.withdrawal(0, 10, sender, "2.0001")
+	tx := must(transaction.NewTransfer(0, 10, f.key.PublicKey(), recipient(dest, "0.1"), amount("0.0001")))
+	batch := must(transaction.NewBatchTransfer(0, 10, f.key.PublicKey(), []transaction.Recipient{recipient(dest, "0.1"), recipient(identity.Address{3}, "0.1")}, amount("0.0001")))
+	wd := f.withdrawal(0, 10, sender, "0.2001")
 	for _, payment := range []transaction.Transaction{tx, batch} {
 		r := f.v.ValidateTransaction(p, payment, 0)
 		if r.Status != Invalid || !errors.Is(r.Err, identity.ErrSignature) || r.View() != nil {
@@ -78,7 +78,7 @@ func TestStandaloneTransactionResults(t *testing.T) {
 	}
 	before := bytes.Clone(p.Metadata())
 	b := f.candidate(p, wd)
-	r := f.v.ValidateBlock(p, b, 300)
+	r := f.v.ValidateBlock(p, b, block.MinimumBlockInterval)
 	if r.Status != Valid || r.View() == nil {
 		t.Fatal(r)
 	}
@@ -88,17 +88,17 @@ func TestStandaloneTransactionResults(t *testing.T) {
 		status Status
 		err    error
 	}{{p, PendingFunding, state.ErrBalance}, {funded, Valid, nil}} {
-		if r := CheckTransfer(tc.view, sender, 0, amount("2.0001").Units()); r.Status != tc.status || !errors.Is(r.Err, tc.err) || r.View() != nil {
+		if r := CheckTransfer(tc.view, sender, 0, amount("0.2001").Units()); r.Status != tc.status || !errors.Is(r.Err, tc.err) || r.View() != nil {
 			t.Fatal(r)
 		}
 	}
 	for _, payment := range []transaction.Transaction{tx, batch} {
-		r := f.v.ValidateTransaction(funded, payment, 300)
+		r := f.v.ValidateTransaction(funded, payment, block.MinimumBlockInterval)
 		if r.Status != Valid || r.Err != nil || r.View() != nil {
 			t.Fatal("funded payment", r)
 		}
 	}
-	if r := f.v.ValidateTransaction(funded, wd, 300); r.Status != Invalid || !errors.Is(r.Err, state.ErrHistory) {
+	if r := f.v.ValidateTransaction(funded, wd, block.MinimumBlockInterval); r.Status != Invalid || !errors.Is(r.Err, state.ErrHistory) {
 		t.Fatal("withdrawal replay", r)
 	}
 	if !bytes.Equal(p.Metadata(), before) || p.Audit() != nil || funded.Audit() != nil {
@@ -123,7 +123,7 @@ func TestActiveGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := f.candidate(p)
-	r := f.v.ValidateBlock(p, b, 300)
+	r := f.v.ValidateBlock(p, b, block.MinimumBlockInterval)
 	if r.Status != Valid || r.View() == nil {
 		t.Fatal(r)
 	}
@@ -131,14 +131,14 @@ func TestActiveGuards(t *testing.T) {
 		t.Fatal(next, err)
 	}
 	for _, invalid := range []Result{{}, failure(state.ErrContext)} {
-		if err := a.ApplyBlock(invalid, 300); !errors.Is(err, ErrNotActive) || a.Snapshot() != p {
+		if err := a.ApplyBlock(invalid, block.MinimumBlockInterval); !errors.Is(err, ErrNotActive) || a.Snapshot() != p {
 			t.Fatal(err)
 		}
 	}
-	if err := a.ApplyBlock(r, 299); !errors.Is(err, ErrNotActive) || a.Snapshot() != p {
+	if err := a.ApplyBlock(r, block.MinimumBlockInterval-1); !errors.Is(err, ErrNotActive) || a.Snapshot() != p {
 		t.Fatal(err)
 	}
-	if err := a.ApplyBlock(r, 300); err != nil {
+	if err := a.ApplyBlock(r, block.MinimumBlockInterval); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.RevertBlock(p.Tip()); !errors.Is(err, state.ErrParent) || a.Snapshot() != r.View() {
@@ -154,14 +154,14 @@ func TestMalformedBlockAdmission(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	raw := must(b.MarshalBinary())
-	q := f.v.NewPending(func() uint64 { return 300 })
-	if r := f.v.ValidateBlock(p, nil, 300); r.Status != Invalid || !errors.Is(r.Err, block.ErrFormat) {
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
+	if r := f.v.ValidateBlock(p, nil, block.MinimumBlockInterval); r.Status != Invalid || !errors.Is(r.Err, block.ErrFormat) {
 		t.Fatal(r)
 	}
 	badHash := bytes.Clone(raw)
 	badHash[0] ^= 1
 	for _, frame := range [][]byte{nil, raw[:block.FixedSize-1], raw[:len(raw)-1], append(bytes.Clone(raw), 0), badHash} {
-		if r := f.v.ValidateBytes(p, frame, 300); r.Status != Invalid || r.Err == nil || r.View() != nil {
+		if r := f.v.ValidateBytes(p, frame, block.MinimumBlockInterval); r.Status != Invalid || r.Err == nil || r.View() != nil {
 			t.Fatal("malformed frame validated", r)
 		}
 		if r := q.Submit(p, frame); r.Status != Invalid || r.Err == nil {
@@ -181,7 +181,7 @@ func TestPendingProtectionAndDiscard(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	raw := must(b.MarshalBinary())
-	q := f.v.NewPending(func() uint64 { return 300 })
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 	pins, releases := 0, 0
 	q.SetHistoryProtector(func(id state.Hash) (func(), error) {
 		if id != p.Tip() {
@@ -244,20 +244,20 @@ func TestPendingWorkAndFamilyIsolation(t *testing.T) {
 	other := f
 	other.key = must(identity.GenerateKey())
 	sender := identity.DeriveAddress(other.key.PublicKey())
-	tx := must(transaction.NewTransfer(0, 10, other.key.PublicKey(), recipient(identity.Address{4}, "1"), amount("0.0001")))
+	tx := must(transaction.NewTransfer(0, 10, other.key.PublicKey(), recipient(identity.Address{4}, "0.1"), amount("0.0001")))
 	ctx := transaction.Context{ChainID: f.id}
 	if err := ctx.Sign(tx, other.key); err != nil {
 		t.Fatal(err)
 	}
-	second := other.candidate(p, tx, other.withdrawal(0, 10, sender, "1.0001"))
-	q := f.v.NewPending(func() uint64 { return 600 })
+	second := other.candidate(p, tx, other.withdrawal(0, 10, sender, "0.1001"))
+	q := f.v.NewPending(func() uint64 { return 2 * block.MinimumBlockInterval })
 	if r := q.Submit(p, must(first.MarshalBinary())); r.Status != Valid {
 		t.Fatal(r)
 	}
 	if r := q.Submit(p, must(second.MarshalBinary())); r.Status != Valid {
 		t.Fatal(r)
 	}
-	childParent := mustResult(t, f.v.ValidateBlock(p, first, 300))
+	childParent := mustResult(t, f.v.ValidateBlock(p, first, block.MinimumBlockInterval))
 	child := f.candidate(childParent)
 	if r := q.Submit(childParent, must(child.MarshalBinary())); r.Status != Valid {
 		t.Fatal(r)
@@ -292,7 +292,7 @@ func TestPendingInvalidInputs(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	raw := must(b.MarshalBinary())
-	q := f.v.NewPending(func() uint64 { return 300 })
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 	if q.ReserveArrival(b.Header, b.Hash, Arrival{}) {
 		t.Fatal("admitted zero arrival")
 	}

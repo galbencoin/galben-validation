@@ -20,7 +20,7 @@ func TestPendingAndReservation(t *testing.T) {
 	other := f
 	other.key = must(identity.GenerateKey())
 	second := other.candidate(p)
-	now := uint64(290)
+	now := uint64(block.MinimumBlockInterval - 1)
 	q := f.v.NewPending(func() uint64 { return now })
 	q.elapsed = func() uint64 { return now * uint64(time.Second) }
 	if !q.Reserve(first.Header, first.Hash) || q.Reserve(first.Header, first.Hash) {
@@ -37,7 +37,7 @@ func TestPendingAndReservation(t *testing.T) {
 	if _, _, ok := q.Take(p); ok {
 		t.Fatal("early activation")
 	}
-	now = 300
+	now = block.MinimumBlockInterval
 	if _, _, ok := q.Take(p); ok {
 		t.Fatal("ignored reservation")
 	}
@@ -78,6 +78,7 @@ func TestFutureAndLimits(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	b.Header.Timestamp = 100
+	b.Header.ActivationTimestamp = must(protocol.BlockInterval(block.MinimumBlockInterval).Activation(b.Header.Timestamp))
 	seal(b, f.id, f.key)
 	raw := must(b.MarshalBinary())
 	now := uint64(39)
@@ -102,7 +103,7 @@ func TestFutureAndLimits(t *testing.T) {
 	if n, m, _ := q.Stats(); n != 1 || m != 0 {
 		t.Fatal(n, m)
 	}
-	now = 300
+	now = b.Header.ActivationTimestamp
 	if r, _, ok := q.Take(p); !ok || r.Status != Valid {
 		t.Fatal(r)
 	}
@@ -113,8 +114,8 @@ func TestCircularPaymentsAndBatch(t *testing.T) {
 	a, b := f.key, must(identity.GenerateKey())
 	fromA, fromB := identity.DeriveAddress(a.PublicKey()), identity.DeriveAddress(b.PublicKey())
 	ctx := transaction.Context{ChainID: f.id}
-	tx := must(transaction.NewTransfer(0, 20, a.PublicKey(), recipient(fromB, "5"), amount("0.0001")))
-	batch := must(transaction.NewBatchTransfer(0, 20, b.PublicKey(), []transaction.Recipient{recipient(fromA, "5"), recipient(identity.Address{3}, "1")}, amount("0.0001")))
+	tx := must(transaction.NewTransfer(0, 20, a.PublicKey(), recipient(fromB, "0.5"), amount("0.0001")))
+	batch := must(transaction.NewBatchTransfer(0, 20, b.PublicKey(), []transaction.Recipient{recipient(fromA, "0.5"), recipient(identity.Address{3}, "0.1")}, amount("0.0001")))
 	if err := ctx.Sign(tx, a); err != nil {
 		t.Fatal(err)
 	}
@@ -122,9 +123,9 @@ func TestCircularPaymentsAndBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	wdA := f.withdrawal(0, 10, fromA, "0.0001")
-	wdB := f.withdrawal(0, 10, fromB, "1.0001")
+	wdB := f.withdrawal(0, 10, fromB, "0.1001")
 	for _, order := range [][]transaction.Transaction{{tx, batch, wdA, wdB}, {wdB, batch, wdA, tx}} {
-		r := f.v.ValidateBlock(p, f.candidate(p, order...), 300)
+		r := f.v.ValidateBlock(p, f.candidate(p, order...), block.MinimumBlockInterval)
 		if r.Status != Valid || r.View().Balance(fromA) != (state.Amount{}) || r.View().Balance(fromB) != (state.Amount{}) || r.View().Audit() != nil {
 			t.Fatal(r)
 		}
@@ -134,16 +135,17 @@ func TestCircularPaymentsAndBatch(t *testing.T) {
 func TestArrivalBeforePrecheck(t *testing.T) {
 	f := setup()
 	b := f.candidate(f.initial)
-	now := uint64(270)
+	now := uint64(block.MinimumBlockInterval - 1)
 	q := f.v.NewPending(func() uint64 { return now })
 	q.elapsed = func() uint64 { return now * uint64(time.Second) }
 	a := q.Arrival()
-	now = 275
+	received := now
+	now += 5
 	if !q.ReserveArrival(b.Header, b.Hash, a) {
 		t.Fatal("missing reservation")
 	}
 	r := q.reserved[owner(&b.Header)]
-	if !r.live(299*uint64(time.Second)) || r.live(300*uint64(time.Second)) {
+	if !r.live((received+29)*uint64(time.Second)) || r.live((received+30)*uint64(time.Second)) {
 		t.Fatal("precheck extended reservation")
 	}
 }
@@ -175,7 +177,7 @@ func TestSingleWaitAndClaim(t *testing.T) {
 	f := setup()
 	p := f.initial
 	b := f.candidate(p)
-	now := uint64(300)
+	now := uint64(block.MinimumBlockInterval)
 	var elapsed uint64
 	q := f.v.NewPending(func() uint64 { return now })
 	q.elapsed = func() uint64 { return elapsed }
@@ -221,7 +223,7 @@ func TestFuturePromotionAtCapacity(t *testing.T) {
 	b := f.candidate(p)
 	limits := DefaultLimits()
 	limits.MaxPendingBlocks = 1
-	q := must(New(limits)).NewPending(func() uint64 { return 300 })
+	q := must(New(limits)).NewPending(func() uint64 { return block.MinimumBlockInterval })
 	if q.Submit(p, must(a.MarshalBinary())).Status != Valid {
 		t.Fatal("first")
 	}
@@ -250,7 +252,7 @@ func TestPrioritySurvivesActivationDelay(t *testing.T) {
 	a := f.candidate(p)
 	f.key = must(identity.GenerateKey())
 	b := f.candidate(p)
-	now := uint64(270)
+	now := uint64(block.MinimumBlockInterval - 1)
 	var elapsed uint64
 	q := f.v.NewPending(func() uint64 { return now })
 	q.elapsed = func() uint64 { return elapsed }
@@ -263,7 +265,7 @@ func TestPrioritySurvivesActivationDelay(t *testing.T) {
 		}
 	}
 	elapsed = uint64(time.Minute)
-	now = 300
+	now = block.MinimumBlockInterval
 	if r, _, ok := q.Take(p); !ok || r.View().Tip() != a.Hash {
 		t.Fatal("priority lost")
 	}
@@ -272,7 +274,7 @@ func TestPrioritySurvivesActivationDelay(t *testing.T) {
 func TestIdleFamilyAndOrphanExpiry(t *testing.T) {
 	f := setup()
 	b := f.candidate(f.initial)
-	q := f.v.NewPending(func() uint64 { return 300 })
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 	var elapsed uint64
 	q.elapsed = func() uint64 { return elapsed }
 	if !q.Reserve(b.Header, b.Hash) {
@@ -297,7 +299,7 @@ func TestIdleFamilyAndOrphanExpiry(t *testing.T) {
 func TestLocalTransitionRetry(t *testing.T) {
 	f := setup()
 	b := f.candidate(f.initial)
-	now := uint64(299)
+	now := uint64(block.MinimumBlockInterval - 1)
 	q := f.v.NewPending(func() uint64 { return now })
 	raw := must(b.MarshalBinary())
 	original := bytes.Clone(raw)
@@ -330,6 +332,7 @@ func TestFutureExpiry(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	b.Header.Timestamp = 100
+	b.Header.ActivationTimestamp = must(protocol.BlockInterval(block.MinimumBlockInterval).Activation(b.Header.Timestamp))
 	seal(b, f.id, f.key)
 	raw := must(b.MarshalBinary())
 	limits := DefaultLimits()
@@ -374,6 +377,7 @@ func TestSweepDuringFuturePromotion(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	b.Header.Timestamp = 100
+	b.Header.ActivationTimestamp = must(protocol.BlockInterval(block.MinimumBlockInterval).Activation(b.Header.Timestamp))
 	seal(b, f.id, f.key)
 	raw := must(b.MarshalBinary())
 	var elapsed uint64
@@ -419,7 +423,7 @@ func TestSweepDuringFuturePromotion(t *testing.T) {
 	if n, m, used := q.Stats(); n != 1 || m != 0 || used != uint64(len(raw)) {
 		t.Fatal(n, m, used)
 	}
-	q.now = func() uint64 { return 300 }
+	q.now = func() uint64 { return b.Header.ActivationTimestamp }
 	if r, _, ok := q.Take(p); !ok || r.Status != Valid {
 		t.Fatal(r)
 	}
@@ -434,7 +438,7 @@ func TestLocalPersistenceAdmission(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	raw := must(b.MarshalBinary())
-	now := uint64(299)
+	now := uint64(block.MinimumBlockInterval - 1)
 	q := f.v.NewPending(func() uint64 { return now })
 	calls, pins := 0, 0
 	q.SetHistoryProtector(func(parent state.Hash) (func(), error) {
@@ -468,7 +472,7 @@ func TestLocalPersistenceAdmission(t *testing.T) {
 	if r := q.Submit(p, must(other.candidate(p).MarshalBinary())); r.Status != PendingActivation || calls != 2 {
 		t.Fatal("remote frame persisted")
 	}
-	now = 300
+	now = block.MinimumBlockInterval
 	third := f
 	third.key = must(identity.GenerateKey())
 	if r := q.Submit(p, must(third.candidate(p).MarshalBinary())); r.Status != Valid || q.local == nil || q.local.hash != b.Hash {
@@ -482,7 +486,7 @@ func TestLocalRestoreOrder(t *testing.T) {
 	first := f.candidate(p)
 	f.key = must(identity.GenerateKey())
 	second := f.candidate(p)
-	q := f.v.NewPending(func() uint64 { return 300 })
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 	q.SetLocalStore(func(state.Hash, uint64, []byte) (uint64, error) {
 		t.Fatal("restoration rewrote a record")
 		return 0, nil
@@ -505,7 +509,7 @@ func TestTakeFrameOwnership(t *testing.T) {
 			p := f.initial
 			b := f.candidate(p)
 			original := must(b.MarshalBinary())
-			q := f.v.NewPending(func() uint64 { return 300 })
+			q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 			released := 0
 			q.SetHistoryProtector(func(state.Hash) (func(), error) {
 				return func() { released++ }, nil
@@ -522,14 +526,14 @@ func TestTakeFrameOwnership(t *testing.T) {
 			q.now = func() uint64 {
 				calls++
 				if calls == 1 {
-					return 300
+					return block.MinimumBlockInterval
 				}
-				return 299
+				return block.MinimumBlockInterval - 1
 			}
 			if r, frame, ok := q.Take(p); ok || frame != nil || r.Status != PendingActivation {
 				t.Fatal("activation changed during claim", r)
 			}
-			q.now = func() uint64 { return 300 }
+			q.now = func() uint64 { return block.MinimumBlockInterval }
 			start := make(chan struct{})
 			claims := make(chan []byte, 2)
 			for range 2 {
@@ -582,7 +586,7 @@ func TestTakeTransientRevalidation(t *testing.T) {
 	p := f.initial
 	b := f.candidate(p)
 	raw := must(b.MarshalBinary())
-	q := f.v.NewPending(func() uint64 { return 300 })
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 	if r := q.Submit(p, raw); r.Status != Valid {
 		t.Fatal(r)
 	}
@@ -606,7 +610,7 @@ func TestTakeInvalidSibling(t *testing.T) {
 	first := f.candidate(p)
 	f.key = must(identity.GenerateKey())
 	second := f.candidate(p)
-	q := f.v.NewPending(func() uint64 { return 300 })
+	q := f.v.NewPending(func() uint64 { return block.MinimumBlockInterval })
 	drops := 0
 	q.SetLocalStore(nil, func(id state.Hash) error {
 		if id != first.Hash {
@@ -642,14 +646,14 @@ func TestRemoteTransitionScope(t *testing.T) {
 	f := setup()
 	g := must(genesis.CreateGenesisBlock(f.id, 0, f.key))
 	wire := must(g.MarshalBinary())
-	net := must(protocol.NewTestNetwork(f.id, g.Hash))
+	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: f.id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
 	p := must(genesis.InitializeGenesisState(net, wire))
 	other := must(genesis.InitializeGenesisState(net, wire))
 	b := f.candidate(p)
 	original := must(b.MarshalBinary())
 	raw := bytes.Clone(original)
-	now := uint64(300)
+	now := uint64(block.MinimumBlockInterval)
 	q := f.v.NewPending(func() uint64 { return now })
 	if r := q.Submit(p, raw); r.Status != Valid {
 		t.Fatal(r)
@@ -659,11 +663,11 @@ func TestRemoteTransitionScope(t *testing.T) {
 	if cached == nil {
 		t.Fatal("missing immediate transition")
 	}
-	now = 299
+	now = block.MinimumBlockInterval - 1
 	if _, _, ok := q.Take(p); ok {
 		t.Fatal("early cached claim")
 	}
-	now = 300
+	now = block.MinimumBlockInterval
 	r, data, ok := q.Take(p)
 	if !ok || r.View() != cached || !bytes.Equal(data, original) {
 		t.Fatal("snapshot or transition changed")
@@ -677,12 +681,12 @@ func TestRemoteTransitionScope(t *testing.T) {
 	if q.local != nil || q.localParent != nil || q.localResult.View() != nil {
 		t.Fatal("confirmed remote transition retained")
 	}
-	now = 299
+	now = block.MinimumBlockInterval - 1
 	q = f.v.NewPending(func() uint64 { return now })
 	if r := q.Submit(p, original); r.Status != PendingActivation || q.localParent != nil {
 		t.Fatal("deferred remote transition retained", r)
 	}
-	now = 300
+	now = block.MinimumBlockInterval
 	if r, _, ok := q.Take(p); !ok || r.Status != Valid {
 		t.Fatal("deferred claim failed", r)
 	}
@@ -713,7 +717,7 @@ func BenchmarkBlockReception(b *testing.B) {
 	b.Run("validate", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if r := f.v.ValidateBlock(p, candidate, 300); r.Status != Valid {
+			if r := f.v.ValidateBlock(p, candidate, block.MinimumBlockInterval); r.Status != Valid {
 				b.Fatal(r)
 			}
 		}
@@ -723,14 +727,14 @@ func BenchmarkBlockReception(b *testing.B) {
 			b.ReportAllocs()
 			var reused int
 			for b.Loop() {
-				now := uint64(300)
+				now := uint64(block.MinimumBlockInterval)
 				q := f.v.NewPending(func() uint64 { return now })
 				submit := q.Submit
 				if path == "local" {
 					submit = q.SubmitLocal
 				}
 				if path == "local" || path == "deferred" {
-					now = 299
+					now = block.MinimumBlockInterval - 1
 				}
 				if r := submit(p, raw); r.Err != nil {
 					b.Fatal(r)
@@ -739,7 +743,7 @@ func BenchmarkBlockReception(b *testing.B) {
 					// Original remote path always revalidated at Take.
 					q.local, q.localParent, q.localResult = nil, nil, Result{}
 				}
-				now = 300
+				now = block.MinimumBlockInterval
 				r, _, ok := q.Take(p)
 				if !ok || r.Status != Valid {
 					b.Fatal(r)

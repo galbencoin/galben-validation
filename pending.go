@@ -46,24 +46,25 @@ func (r reservation) live(now uint64) bool {
 // Pending keeps immutable wire frames, not unbounded provisional account trees.
 // Each queue belongs to one network. The clock returns current Unix seconds.
 type Pending struct {
-	protect     func(state.Hash) (func(), error)
-	saveLocal   func(state.Hash, uint64, []byte) (uint64, error)
-	dropLocal   func(state.Hash) error
-	local       *entry
-	localParent *state.View
-	localResult Result
-	mu          sync.Mutex
-	validator   *Validator
-	now         func() uint64
-	elapsed     func() uint64
-	spent       map[producer]bool
-	families    map[state.Hash]uint64
-	seq, used   uint64
-	ready       map[producer]*entry
-	future      map[state.Hash]*entry
-	reserved    map[producer]reservation
-	waits       map[state.Hash]producer
-	delivered   map[state.Hash]state.Hash
+	protect       func(state.Hash) (func(), error)
+	saveLocal     func(state.Hash, uint64, []byte) (uint64, error)
+	dropLocal     func(state.Hash) error
+	recoveryGuard func(state.Hash, state.Hash, uint64, func(state.Hash) bool) bool
+	local         *entry
+	localParent   *state.View
+	localResult   Result
+	mu            sync.Mutex
+	validator     *Validator
+	now           func() uint64
+	elapsed       func() uint64
+	spent         map[producer]bool
+	families      map[state.Hash]uint64
+	seq, used     uint64
+	ready         map[producer]*entry
+	future        map[state.Hash]*entry
+	reserved      map[producer]reservation
+	waits         map[state.Hash]producer
+	delivered     map[state.Hash]state.Hash
 }
 
 func (v *Validator) NewPending(now func() uint64) *Pending {
@@ -209,6 +210,25 @@ func (q *Pending) SetLocalStore(save func(state.Hash, uint64, []byte) (uint64, e
 	q.seq = max(q.seq, last)
 }
 
+// SetRecoveryGuard protects eligible inherited candidates even if the clock
+// advances or another recovery runs while a new frame is being validated.
+// The callback runs under the queue lock; it must not reenter Pending.
+func (q *Pending) SetRecoveryGuard(guard func(parent, id state.Hash, now uint64, admitted func(state.Hash) bool) bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.recoveryGuard = guard
+}
+
+func (q *Pending) hasReady(id state.Hash) bool {
+	for _, e := range q.ready {
+		if e.hash == id {
+			return true
+		}
+	}
+	_, delivered := q.delivered[id]
+	return delivered
+}
+
 // ReconcileLocal recognizes a durable candidate already in the ready queue.
 // A network retry of the same frame must retain its original local order.
 func (q *Pending) ReconcileLocal(id state.Hash, order uint64) bool {
@@ -306,6 +326,9 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	}
 	if q.ready[k] != nil {
 		return Result{Status: Duplicate}
+	}
+	if restored == 0 && q.recoveryGuard != nil && q.recoveryGuard(k.parent, hash, q.now(), q.hasReady) {
+		return full
 	}
 	if restored != 0 {
 		if !q.canRestoreLocal(size, used) {
