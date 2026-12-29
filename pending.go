@@ -220,10 +220,11 @@ func (q *Pending) SetLocalStore(save func(state.Hash, uint64, []byte) (uint64, e
 	q.seq = max(q.seq, last)
 }
 
-// SetRecoveryGuard protects eligible inherited candidates even if the clock
-// advances or another recovery runs while a new frame is being validated.
+// SetRecoveryGuard protects inherited siblings through the incoming block's
+// activation time, or the current time if later. A pending block must not
+// take the last slot from a sibling that will be eligible when it activates.
 // The callback runs under the queue lock; it must not reenter Pending.
-func (q *Pending) SetRecoveryGuard(guard func(parent, id state.Hash, now uint64, admitted func(state.Hash) bool) bool) {
+func (q *Pending) SetRecoveryGuard(guard func(parent, id state.Hash, through uint64, admitted func(state.Hash) bool) bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.recoveryGuard = guard
@@ -327,18 +328,23 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		if local {
 			return failure(protocol.ErrBeforeParent)
 		}
+		if q.future[hash] != nil {
+			return Result{Status: Duplicate}
+		}
+	} else if q.ready[k] != nil {
+		return Result{Status: Duplicate}
+	}
+	// Deferred frames share the same byte budget as ready siblings.
+	if restored == 0 && q.recoveryGuard != nil && q.recoveryGuard(k.parent, hash, max(q.now(), h.ActivationTimestamp), q.hasReady) {
+		return full
+	}
+	if r.Status == PendingValidation {
 		return q.deferFrame(owned, k, hash, h.Timestamp, r, true)
 	}
 	old := q.future[hash]
 	used := q.used
 	if old != nil {
 		used -= uint64(len(old.raw))
-	}
-	if q.ready[k] != nil {
-		return Result{Status: Duplicate}
-	}
-	if restored == 0 && q.recoveryGuard != nil && q.recoveryGuard(k.parent, hash, q.now(), q.hasReady) {
-		return full
 	}
 	if restored != 0 {
 		if !q.canRestoreLocal(size, used) {
