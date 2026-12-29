@@ -32,9 +32,10 @@ const (
 )
 
 type Result struct {
-	Status  Status
-	Err     error
-	changes *state.ChangeSet
+	Status   Status
+	Err      error
+	changes  *state.ChangeSet
+	verified bool
 }
 
 func (r Result) View() *state.View {
@@ -84,10 +85,28 @@ func CheckStandalone(parent *state.View, tx transaction.Transaction, now uint64)
 		return err
 	}
 	r := block.RulesFor(parent.Config())
-	if block.TransactionSize(tx, r) > r.MaxBlockSize-block.MinOrdinaryBlockSize {
+	if block.TransactionSize(tx, r) > StandaloneCapacity(parent) {
 		return transaction.ErrFormat
 	}
 	return nil
+}
+
+// StandaloneCapacity returns the space for one encoded transaction after
+// mandatory entries at the next height, or zero when no slot is available.
+func StandaloneCapacity(parent *state.View) int {
+	if parent == nil || parent.Height() == math.MaxUint64 {
+		return 0
+	}
+	r := block.RulesFor(parent.Config())
+	count, size := block.RewardPaymentCount, block.MinOrdinaryBlockSize
+	if parent.Height()+1 >= r.StakeActivationHeight {
+		count++
+		size += transaction.StakeDepositSize
+	}
+	if r.MaxTransactionsPerBlock <= count {
+		return 0
+	}
+	return r.MaxBlockSize - size
 }
 
 func rulesForParent(parent *state.View) block.Rules {
@@ -95,6 +114,27 @@ func rulesForParent(parent *state.View) block.Rules {
 		return block.DefaultRules()
 	}
 	return block.RulesFor(parent.Config())
+}
+
+// checkFrame verifies commitments without consulting parent state.
+func checkFrame(b *block.Block, cfg protocol.NetworkConfig) error {
+	if b.Header.Height == 0 {
+		return block.ErrFormat
+	}
+	if err := b.CheckPreliminaryPoW(cfg.Consensus); err != nil {
+		return err
+	}
+	return b.VerifyWithRules(cfg.ChainID, block.RulesFor(cfg))
+}
+
+func (v *Validator) checkDeferred(cfg protocol.NetworkConfig, raw []byte) (block.Header, error) {
+	v.slots <- struct{}{}
+	defer func() { <-v.slots }()
+	var b block.Block
+	if err := b.UnmarshalWithRules(raw, block.RulesFor(cfg)); err != nil {
+		return block.Header{}, err
+	}
+	return b.Header, checkFrame(&b, cfg)
 }
 
 // ValidateBytes gates deserialization as well as validation.
@@ -148,16 +188,21 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	if err != nil {
 		return failure(err)
 	}
+	if err := checkFrame(b, parent.Config()); err != nil {
+		return failure(err)
+	}
 	if timing == protocol.PendingValidation {
-		return Result{Status: PendingValidation}
+		return Result{Status: PendingValidation, verified: true}
 	}
+	r := v.validateTransition(parent, b, branch, timing)
+	r.verified = true
+	return r
+}
+
+func (v *Validator) validateTransition(parent *state.View, b *block.Block, branch []asr.Ancestor, timing protocol.TimeStatus) Result {
 	cfg := parent.Config()
-	if err := b.CheckPreliminaryPoW(cfg.Consensus); err != nil {
-		return failure(err)
-	}
-	if err := b.VerifyWithRules(cfg.ChainID, rules); err != nil {
-		return failure(err)
-	}
+	rules := block.RulesFor(cfg)
+	h := &b.Header
 	ctx := h.Context(cfg.ChainID)
 	ids := make(map[state.ID]struct{}, len(b.Body))
 	for i, tx := range b.Body {

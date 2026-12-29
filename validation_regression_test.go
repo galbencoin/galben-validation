@@ -317,7 +317,7 @@ func TestPendingInvalidInputs(t *testing.T) {
 	badHash := bytes.Clone(raw)
 	badHash[0] ^= 1
 	for _, frame := range [][]byte{nil, badHash} {
-		if r := q.DeferContext(frame); r.Status != Invalid || r.Err == nil {
+		if r := q.DeferContext(f.initial.Config(), frame); r.Status != Invalid || r.Err == nil {
 			t.Fatal(r)
 		}
 	}

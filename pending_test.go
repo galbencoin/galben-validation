@@ -2,6 +2,7 @@ package validation
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 	"time"
 
@@ -124,6 +125,11 @@ func TestCircularPaymentsAndBatch(t *testing.T) {
 	}
 	wdA := f.withdrawal(0, 10, fromA, "0.0001")
 	wdB := f.withdrawal(0, 10, fromB, "0.1001")
+	bad := *batch
+	bad.Signature[0] ^= 1
+	if r := f.v.ValidateBlock(p, f.candidate(p, tx, &bad, wdA, wdB), block.MinimumBlockInterval); r.Status != Invalid || !errors.Is(r.Err, identity.ErrSignature) {
+		t.Fatal("invalid batch signature", r)
+	}
 	for _, order := range [][]transaction.Transaction{{tx, batch, wdA, wdB}, {wdB, batch, wdA, tx}} {
 		r := f.v.ValidateBlock(p, f.candidate(p, order...), block.MinimumBlockInterval)
 		if r.Status != Valid || r.View().Balance(fromA) != (state.Amount{}) || r.View().Balance(fromB) != (state.Amount{}) || r.View().Audit() != nil {
@@ -227,7 +233,7 @@ func TestFuturePromotionAtCapacity(t *testing.T) {
 	if q.Submit(p, must(a.MarshalBinary())).Status != Valid {
 		t.Fatal("first")
 	}
-	if q.DeferContext(must(b.MarshalBinary())).Status != MissingContext {
+	if q.DeferContext(f.initial.Config(), must(b.MarshalBinary())).Status != MissingContext {
 		t.Fatal("future")
 	}
 	_, _, before := q.Stats()
@@ -281,7 +287,7 @@ func TestIdleFamilyAndOrphanExpiry(t *testing.T) {
 		t.Fatal("reservation")
 	}
 	q.Cancel(b.Header, b.Hash)
-	if q.DeferContext(must(b.MarshalBinary())).Status != MissingContext {
+	if q.DeferContext(f.initial.Config(), must(b.MarshalBinary())).Status != MissingContext {
 		t.Fatal("defer")
 	}
 	elapsed = uint64(familyIdle)

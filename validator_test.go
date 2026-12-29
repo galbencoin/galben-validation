@@ -229,6 +229,11 @@ func TestStakeFundingAndMaturity(t *testing.T) {
 			t.Fatal(n, r)
 		}
 	}
+	bad := stake("5")
+	bad.Signature[0] ^= 1
+	if r := f.v.ValidateBlock(p, f.candidate(p, bad), 11*block.MinimumBlockInterval); r.Status != Invalid || !errors.Is(r.Err, identity.ErrSignature) {
+		t.Fatal("invalid stake signature", r)
+	}
 	b := f.candidate(p, stake("2"), stake("3"))
 	r := f.v.ValidateBlock(p, b, 11*block.MinimumBlockInterval)
 	if r.Status != Valid || a.ApplyBlock(r, 11*block.MinimumBlockInterval) != nil {
@@ -305,5 +310,36 @@ func TestConcurrentCandidates(t *testing.T) {
 	wg.Wait()
 	if len(wins) != 1 {
 		t.Fatal(len(wins))
+	}
+}
+
+func TestBlockRejections(t *testing.T) {
+	f := setup()
+	first := f.candidate(f.initial)
+	p := f.v.ValidateBlock(f.initial, first, block.MinimumBlockInterval).View()
+	for _, tc := range []struct {
+		name   string
+		change func(*block.Block)
+		reseal bool
+		err    error
+	}{
+		{"producer signature", func(b *block.Block) { b.Signature[0] ^= 1 }, false, identity.ErrSignature},
+		{"body commitment", func(b *block.Block) { b.Body[0].(*transaction.BlockSubsidy).RecipientAddress[0] ^= 1 }, false, nil},
+		{"before parent", func(b *block.Block) { b.Header.Timestamp-- }, true, protocol.ErrBeforeParent},
+		{"activation", func(b *block.Block) { b.Header.ActivationTimestamp++ }, true, protocol.ErrInvalidActivation},
+		{"height", func(b *block.Block) { b.Header.Height++ }, true, state.ErrParent},
+		{"first hash", func(b *block.Block) { b.Header.FirstBlockHash[0] ^= 1 }, true, asr.ErrWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := f.candidate(p)
+			tc.change(b)
+			if tc.reseal {
+				seal(b, f.id, f.key)
+			}
+			r := f.v.ValidateBlock(p, b, 2*block.MinimumBlockInterval)
+			if r.Status != Invalid || r.Err == nil || tc.err != nil && !errors.Is(r.Err, tc.err) || r.View() != nil {
+				t.Fatal(r)
+			}
+		})
 	}
 }

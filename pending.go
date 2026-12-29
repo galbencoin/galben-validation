@@ -2,8 +2,10 @@ package validation
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -120,7 +122,7 @@ func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) boo
 	}
 	k := owner(&h)
 	q.expire()
-	if q.spent[k] || len(q.spent) >= 8*q.validator.limits.MaxPendingBlocks || q.ready[k] != nil || len(q.reserved) >= q.validator.limits.MaxPendingBlocks {
+	if _, active := q.reserved[k]; active || q.spent[k] || len(q.spent) >= 8*q.validator.limits.MaxPendingBlocks || q.ready[k] != nil || len(q.reserved) >= q.validator.limits.MaxPendingBlocks {
 		return false
 	}
 	work, err := chain.BlockWork(h.Height, h.PowTarget)
@@ -166,7 +168,7 @@ func (q *Pending) Sweep() {
 		}
 	}
 	for parent, last := range q.families {
-		if now-last >= uint64(familyIdle) && !q.hasParent(parent) {
+		if now-last >= uint64(familyIdle) && !q.hasParent(parent) && !q.hasReservation(parent) {
 			delete(q.families, parent)
 		}
 	}
@@ -260,21 +262,46 @@ func (q *Pending) ReconcileLocal(id state.Hash, order uint64) bool {
 func (q *Pending) CanRestoreLocal(id state.Hash, size uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	_, ok := q.admission(id, size, true)
+	return ok
+}
+
+// admission plans eviction under q.mu. Commit only after protection and
+// durable storage succeed. A promotion replaces its own frame for free.
+func (q *Pending) admission(id state.Hash, size uint64, restored bool) ([]*entry, bool) {
+	l := q.validator.limits
+	if len(q.ready) >= l.MaxPendingBlocks {
+		return nil, false
+	}
+	limit := l.MaxPendingBlocksMemory
+	if size > limit && !restored {
+		return nil, false
+	}
+	// A single inherited frame may exceed a reduced limit when admitted alone.
+	available := max(limit, size) - size
 	used := q.used
 	if old := q.future[id]; old != nil {
 		used -= uint64(len(old.raw))
 	}
-	return q.canRestoreLocal(size, used)
-}
-
-func (q *Pending) canRestoreLocal(size, used uint64) bool {
-	l := q.validator.limits
-	if len(q.ready) >= l.MaxPendingBlocks {
-		return false
+	if used <= available {
+		return nil, true
 	}
-	// A single inherited frame may exceed the new byte limit. Admit it
-	// alone so a valid durable record cannot become permanently stranded.
-	return used == 0 || used <= l.MaxPendingBlocksMemory && size <= l.MaxPendingBlocksMemory-used
+	var candidates []*entry
+	for hash, e := range q.future {
+		if hash != id && !e.claimed {
+			candidates = append(candidates, e)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b *entry) int {
+		return cmp.Compare(b.activation, a.activation)
+	})
+	for i, e := range candidates {
+		used -= uint64(len(e.raw))
+		if used <= available {
+			return candidates[:i+1], true
+		}
+	}
+	return nil, false
 }
 
 // RestoreLocal revalidates the signed frame without rewriting its record.
@@ -307,7 +334,9 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	owned := bytes.Clone(raw)
 	r := q.validator.ValidateBytes(parent, owned, q.now())
 	if r.Status == Invalid {
-		q.Cancel(h, hash)
+		if r.verified {
+			q.Cancel(h, hash)
+		}
 		return r
 	}
 	if r.Status == MissingContext {
@@ -318,7 +347,6 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	if _, seen := q.delivered[hash]; seen {
 		return Result{Status: Duplicate}
 	}
-	l := q.validator.limits
 	size := uint64(len(raw))
 	full := Result{Status: ResourceLimit, Err: ErrCapacity}
 	if r.Status == PendingValidation {
@@ -339,18 +367,10 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		return full
 	}
 	if r.Status == PendingValidation {
-		return q.deferFrame(owned, k, hash, h.Timestamp, r, true)
+		return q.deferFrame(owned, k, hash, h.Timestamp, r)
 	}
-	old := q.future[hash]
-	used := q.used
-	if old != nil {
-		used -= uint64(len(old.raw))
-	}
-	if restored != 0 {
-		if !q.canRestoreLocal(size, used) {
-			return full
-		}
-	} else if len(q.ready) >= l.MaxPendingBlocks || used > l.MaxPendingBlocksMemory || size > l.MaxPendingBlocksMemory-used {
+	evict, ok := q.admission(hash, size, restored != 0)
+	if !ok {
 		return full
 	}
 	// Acquire protection before publishing the slot, including promotions.
@@ -382,7 +402,11 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	}
 	q.seq = max(q.seq, order)
 	delete(q.reserved, k)
-	if old != nil {
+	for _, e := range evict {
+		delete(q.future, e.hash)
+		q.used -= uint64(len(e.raw))
+	}
+	if old := q.future[hash]; old != nil {
 		delete(q.future, hash)
 		q.used -= uint64(len(old.raw))
 	}
@@ -576,11 +600,22 @@ func (q *Pending) finish(id state.Hash, delivered bool) {
 	}
 }
 
+// Call after expire with q.mu held. Reservations alone are not schedulable.
+func (q *Pending) hasReservation(parent state.Hash) bool {
+	for k := range q.reserved {
+		if k.parent == parent {
+			return true
+		}
+	}
+	return false
+}
+
 // Retire releases a parent's local queue after its alternatives have been handed off.
 func (q *Pending) Retire(parent state.Hash) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.hasParent(parent) {
+	q.expire()
+	if q.hasParent(parent) || q.hasReservation(parent) {
 		return false
 	}
 	delete(q.families, parent)
@@ -592,12 +627,6 @@ func (q *Pending) Retire(parent state.Hash) bool {
 	for hash, p := range q.delivered {
 		if p == parent {
 			delete(q.delivered, hash)
-		}
-	}
-	for k, r := range q.reserved {
-		if k.parent == parent {
-			delete(q.reserved, k)
-			delete(q.waits, r.hash)
 		}
 	}
 	return true
@@ -633,27 +662,24 @@ func (q *Pending) hasParent(id state.Hash) bool {
 	return false
 }
 
-// DeferContext shares the bounded future-frame budget. Unverified frames
-// receive neither a producer slot nor arrival priority.
-func (q *Pending) DeferContext(raw []byte) Result {
+// DeferContext authenticates the frame before reserving its hash. State
+// and transaction checks still run when the parent becomes available.
+func (q *Pending) DeferContext(cfg protocol.NetworkConfig, raw []byte) Result {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return failure(block.ErrFormat)
 	}
-	var h block.Header
-	if err := h.UnmarshalBinary(raw[block.HashSize : block.HashSize+block.HeaderSize]); err != nil {
+	owned := bytes.Clone(raw)
+	h, err := q.validator.checkDeferred(cfg, owned)
+	if err != nil {
 		return failure(err)
-	}
-	hash, err := h.Hash()
-	if err != nil || hash != state.Hash(raw[:block.HashSize]) || h.Height == 0 {
-		return failure(block.ErrHash)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.deferFrame(raw, owner(&h), hash, h.Timestamp, Result{Status: MissingContext, Err: state.ErrContext}, false)
+	return q.deferFrame(owned, owner(&h), state.Hash(owned[:block.HashSize]), h.Timestamp, Result{Status: MissingContext, Err: state.ErrContext})
 }
 
 // deferFrame runs with q.mu held. Only the first admission sets the deadline.
-func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp uint64, r Result, owned bool) Result {
+func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp uint64, r Result) Result {
 	if q.future[hash] != nil {
 		return Result{Status: Duplicate}
 	}
@@ -663,10 +689,11 @@ func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp 
 	}
 	lifetime := contextLifetime
 	if r.Status == PendingValidation {
+		now := q.now()
+		if timestamp > now && timestamp-now > protocol.MaxFutureTimestamp+uint64(futureLifetime/time.Second) {
+			return Result{Status: ResourceLimit, Err: ErrCapacity}
+		}
 		lifetime = futureLifetime
-	}
-	if !owned {
-		raw = bytes.Clone(raw)
 	}
 	q.future[hash] = &entry{raw: raw, owner: k, hash: hash, activation: timestamp, expires: q.elapsed() + uint64(lifetime)}
 	q.used += uint64(len(raw))
