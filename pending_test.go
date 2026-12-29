@@ -77,7 +77,7 @@ func TestFutureAndLimits(t *testing.T) {
 	f := setup()
 	p := f.initial
 	b := f.candidate(p)
-	b.Header.Timestamp = 100
+	b.Header.Timestamp = 40 + protocol.MaxFutureTimestamp
 	b.Header.ActivationTimestamp = must(protocol.BlockInterval(block.MinimumBlockInterval).Activation(b.Header.Timestamp))
 	seal(b, f.id, f.key)
 	raw := must(b.MarshalBinary())
@@ -331,7 +331,7 @@ func TestFutureExpiry(t *testing.T) {
 	f := setup()
 	p := f.initial
 	b := f.candidate(p)
-	b.Header.Timestamp = 100
+	b.Header.Timestamp = 40 + protocol.MaxFutureTimestamp
 	b.Header.ActivationTimestamp = must(protocol.BlockInterval(block.MinimumBlockInterval).Activation(b.Header.Timestamp))
 	seal(b, f.id, f.key)
 	raw := must(b.MarshalBinary())
@@ -376,7 +376,7 @@ func TestSweepDuringFuturePromotion(t *testing.T) {
 	f := setup()
 	p := f.initial
 	b := f.candidate(p)
-	b.Header.Timestamp = 100
+	b.Header.Timestamp = 40 + protocol.MaxFutureTimestamp
 	b.Header.ActivationTimestamp = must(protocol.BlockInterval(block.MinimumBlockInterval).Activation(b.Header.Timestamp))
 	seal(b, f.id, f.key)
 	raw := must(b.MarshalBinary())

@@ -7,6 +7,7 @@ import (
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/transaction"
 )
@@ -61,7 +62,7 @@ func TestStandaloneTransactionResults(t *testing.T) {
 		{"withdrawal", p, wd, Valid, nil},
 		{"over reserve", p, f.withdrawal(0, 10, sender, "101"), Invalid, state.ErrReserve},
 		{"expired", p, f.withdrawal(0, 2017, sender, "1"), Invalid, transaction.ErrValidity},
-		{"future", p, f.withdrawal(61, 10, sender, "1"), Invalid, transaction.ErrTimestamp},
+		{"future", p, f.withdrawal(protocol.MaxFutureTimestamp+1, 10, sender, "1"), Invalid, transaction.ErrTimestamp},
 		{"reward", p, must(transaction.NewFeePayment(recipient(dest, "0"))), Invalid, transaction.ErrFormat},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
