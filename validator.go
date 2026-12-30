@@ -18,8 +18,11 @@ import (
 	"galben.org/node/internal/transaction"
 )
 
+// Status classifies the outcome of a validation.
 type Status uint8
 
+// Outcomes of a validation. Only Invalid is a permanent failure. The zero
+// value is Invalid, so an unset result is never accepted.
 const (
 	Invalid Status = iota
 	Valid
@@ -31,6 +34,9 @@ const (
 	ResourceLimit
 )
 
+// Result is the outcome for one candidate. A result with changes can be
+// applied later. The verified field is true once the header and signature are
+// authentic.
 type Result struct {
 	Status   Status
 	Err      error
@@ -38,6 +44,7 @@ type Result struct {
 	verified bool
 }
 
+// View returns the state after the block, or nil if it was not evaluated.
 func (r Result) View() *state.View {
 	if r.changes == nil {
 		return nil
@@ -45,6 +52,8 @@ func (r Result) View() *state.View {
 	return r.changes.Result()
 }
 
+// failure maps an error to a status. Missing branch data is not the fault of
+// the candidate.
 func failure(err error) Result {
 	if errors.Is(err, state.ErrContext) {
 		return Result{Status: MissingContext, Err: err}
@@ -52,19 +61,24 @@ func failure(err error) Result {
 	return Result{Status: Invalid, Err: err}
 }
 
+// Limits bounds the local resources used for validation and pending blocks.
 type Limits struct {
 	MaxConcurrentBlockValidations, MaxSignatureWorkers int
 	MaxPendingBlocks, MaxFutureBlocks                  int
 	MaxPendingBlocksMemory                             uint64
 }
 
+// DefaultLimits returns the limits used when the node does not set its own.
 func DefaultLimits() Limits { return Limits{2, runtime.GOMAXPROCS(0), 128, 128, 512 << 20} }
 
+// Validator runs the checks. It is stateless apart from two semaphores, so it
+// can be shared by several goroutines.
 type Validator struct {
 	limits                Limits
 	slots, signatureSlots chan struct{}
 }
 
+// New creates a validator. All limits must be positive.
 func New(l Limits) (*Validator, error) {
 	if l.MaxConcurrentBlockValidations < 1 || l.MaxSignatureWorkers < 1 || l.MaxPendingBlocks < 1 || l.MaxFutureBlocks < 1 || l.MaxPendingBlocksMemory == 0 {
 		return nil, errors.New("invalid validation limits")
@@ -109,6 +123,7 @@ func StandaloneCapacity(parent *state.View) int {
 	return r.MaxBlockSize - size
 }
 
+// rulesForParent uses the compiled rules when the parent is unknown.
 func rulesForParent(parent *state.View) block.Rules {
 	if parent == nil {
 		return block.DefaultRules()
@@ -127,6 +142,7 @@ func checkFrame(b *block.Block, cfg protocol.NetworkConfig) error {
 	return b.VerifyWithRules(cfg.ChainID, block.RulesFor(cfg))
 }
 
+// checkDeferred authenticates a frame whose parent is not available yet.
 func (v *Validator) checkDeferred(cfg protocol.NetworkConfig, raw []byte) (block.Header, error) {
 	v.slots <- struct{}{}
 	defer func() { <-v.slots }()
@@ -155,6 +171,8 @@ func (v *Validator) ValidateBlock(parent *state.View, b *block.Block, now uint64
 	return v.validate(parent, b, now)
 }
 
+// validate runs the checks that do not need the state first, ordered by cost,
+// and leaves the transition for the end.
 func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Result {
 	if b == nil || b.Header.Version != block.Version || b.Header.Height == 0 {
 		return failure(block.ErrFormat)
@@ -163,6 +181,7 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	if err := b.CheckBodyWithRules(rules); err != nil {
 		return failure(err)
 	}
+	// The candidate must extend exactly this parent.
 	h := &b.Header
 	if parent == nil || h.PreviousBlockHash != parent.Tip() {
 		return failure(state.ErrContext)
@@ -188,6 +207,7 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	if err != nil {
 		return failure(err)
 	}
+	// Check hash, preliminary work, producer signature and Merkle root.
 	if err := checkFrame(b, parent.Config()); err != nil {
 		return failure(err)
 	}
@@ -199,11 +219,15 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 	return r
 }
 
+// validateTransition checks everything that depends on account state. The
+// exact target needs the real fees, so the final proof of work is checked
+// here.
 func (v *Validator) validateTransition(parent *state.View, b *block.Block, branch []asr.Ancestor, timing protocol.TimeStatus) Result {
 	cfg := parent.Config()
 	rules := block.RulesFor(cfg)
 	h := &b.Header
 	ctx := h.Context(cfg.ChainID)
+	// Two transactions in the block cannot share an identifier.
 	ids := make(map[state.ID]struct{}, len(b.Body))
 	for i, tx := range b.Body {
 		id, err := ctx.Hash(tx)
@@ -246,6 +270,7 @@ func (v *Validator) validateTransition(parent *state.View, b *block.Block, branc
 	return Result{Status: status, changes: changes}
 }
 
+// verify checks one signature within the global limit of workers.
 func (v *Validator) verify(ctx *transaction.Context, tx transaction.Transaction, key identity.PublicKey) error {
 	v.signatureSlots <- struct{}{}
 	defer func() { <-v.signatureSlots }()
@@ -266,6 +291,7 @@ func (v *Validator) verifyAll(ctx *transaction.Context, body block.Body) error {
 				if j >= len(body) {
 					return
 				}
+				// Rewards and genesis withdrawals carry no signature.
 				switch x := body[j].(type) {
 				case *transaction.Transfer:
 					errs[j] = v.verify(ctx, x, x.SenderPublicKey)

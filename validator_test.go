@@ -1,3 +1,5 @@
+// Complete block validation and rejection of altered blocks.
+
 package validation
 
 import (

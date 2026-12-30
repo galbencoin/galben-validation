@@ -1,3 +1,5 @@
+// Pending queue: activation, claims, expiry and local blocks.
+
 package validation
 
 import (

@@ -18,6 +18,7 @@ func (v *Validator) ValidateTransaction(parent *state.View, tx transaction.Trans
 	var key identity.PublicKey
 	var ts uint64
 	cost := new(big.Int)
+	// Calculate the total debit, including the fee.
 	switch x := tx.(type) {
 	case *transaction.Transfer:
 		key, ts = x.SenderPublicKey, x.Timestamp
@@ -56,7 +57,10 @@ func CheckTransfer(parent *state.View, sender state.Address, ts uint64, cost *bi
 	return checkTransfer(parent, sender, ts, cost, nil)
 }
 
+// checkTransfer checks history, signature and funds in that order. A nil
+// verify skips the signature.
 func checkTransfer(parent *state.View, sender state.Address, ts uint64, cost *big.Int, verify func() error) Result {
+	// A sender must use increasing timestamps while its history is active.
 	if last, ok := parent.TransferHistory(sender); ok && ts <= last.Timestamp {
 		return failure(state.ErrHistory)
 	}

@@ -59,10 +59,88 @@ When a limit is reached, a new block displaces waiting remote blocks that rank b
 
 `Active` publishes one view at a time in memory. `ApplyBlock` requires a result based on the current view and a reached activation time. `RevertBlock` restores the previous view while its undo data is retained. The node uses `galben-ledger` for durable activation instead.
 
+## Flow
+
+```text
+Submit(parent view, frame)
+  -> ValidateBytes   structure, parent, timing, work, signatures, state, proofs
+  -> Invalid         reject
+  -> clock too far   keep the frame and check it again with RetryFuture
+  -> otherwise       occupy the slot of the producer and parent
+
+activation time reached
+  -> Due(parent) -> Take(parent view) -> the ledger stores and activates the block
+  -> Confirm, Discard or Release
+```
+
+`Take` validates the block again unless its transition is still cached. A result is never applied to a parent other than the one it was checked against.
+
+## Ports and adapters
+
+`Pending` receives its storage dependencies as functions. `galben-ledger` installs them at startup, and the queue works without them in tests.
+
+| Port | Installed with | Purpose |
+| --- | --- | --- |
+| `now func() uint64` | `NewPending` | Local clock in Unix seconds |
+| `protect` | `SetHistoryProtector` | Prevents pruning of the history that a queued block needs |
+| `save`, `drop` | `SetLocalStore` | Durable journal of blocks mined by this node |
+| `guard` | `SetRecoveryGuard` | Keeps space for local blocks recovered after a restart |
+
+The hooks run under the queue lock and must not call back into `Pending`.
+
+| Consumer | Uses |
+| --- | --- |
+| `galben-ledger` | `Validator` and `Pending` for every candidate block |
+| `galben-mempool` | `CheckStandalone`, `CheckTransfer`, `CheckWithdrawal` and `Validator` |
+| `galben-mining` | `Validator`, to check a mined block before submitting it |
+| `galben-storage-disk` | `Validator`, in `Frame.Validate`, to check a decoded frame without decoding it again |
+| `galben-config` | `Limits` and `DefaultLimits` |
+
+## Example
+
+```go
+package validation_test
+
+import (
+	"fmt"
+	"time"
+
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/validation"
+)
+
+// check validates one received frame against the active view.
+func check(parent *state.View, raw []byte) (*state.View, error) {
+	v, err := validation.New(validation.DefaultLimits())
+	if err != nil {
+		return nil, err
+	}
+	r := v.ValidateBytes(parent, raw, uint64(time.Now().Unix()))
+	switch r.Status {
+	case validation.Valid, validation.PendingActivation:
+		return r.View(), nil
+	default:
+		// Err is nil for PendingValidation, so report the status too.
+		return nil, fmt.Errorf("block not accepted (status %d): %v", r.Status, r.Err)
+	}
+}
+```
+
+Create one `Validator` for the whole node. Its limits only work if every caller shares it.
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

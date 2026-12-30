@@ -1,3 +1,5 @@
+// Chain longer than the fee window. Skipped with -short.
+
 package validation
 
 import (

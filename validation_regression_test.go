@@ -1,3 +1,5 @@
+// Limits, standalone transactions and invalid use of the API.
+
 package validation
 
 import (

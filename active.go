@@ -8,6 +8,7 @@ import (
 	"galben.org/node/internal/state"
 )
 
+// ErrNotActive reports a result that cannot be applied to the current view.
 var ErrNotActive = errors.New("activation not reached or stale validation")
 
 // Active serializes publication, not validation. History roots can be discarded
@@ -19,6 +20,7 @@ type Active struct {
 	headers map[state.Hash]*block.Header
 }
 
+// NewActive starts at the genesis view.
 func NewActive(genesis *state.View) (*Active, error) {
 	if genesis == nil || genesis.Height() != 0 {
 		return nil, state.ErrContext
@@ -30,7 +32,10 @@ func NewActive(genesis *state.View) (*Active, error) {
 	return &Active{current: genesis, undo: make(map[uint64]*state.ChangeSet), headers: map[state.Hash]*block.Header{genesis.Tip(): &h}}, nil
 }
 
+// Snapshot returns the current view. It is safe to keep and read.
 func (a *Active) Snapshot() *state.View { a.mu.RLock(); defer a.mu.RUnlock(); return a.current }
+
+// Header returns a copy of the header of any block applied so far.
 func (a *Active) Header(hash state.Hash) (block.Header, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -41,6 +46,8 @@ func (a *Active) Header(hash state.Hash) (block.Header, bool) {
 	return *h, true
 }
 
+// ApplyBlock publishes the result of a validated block. The result must come
+// from the current view, and its activation time must have been reached.
 func (a *Active) ApplyBlock(r Result, now uint64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -58,6 +65,8 @@ func (a *Active) ApplyBlock(r Result, now uint64) error {
 	return nil
 }
 
+// RevertBlock restores the parent of the active tip. The caller names the tip
+// that it expects, which detects a concurrent change.
 func (a *Active) RevertBlock(expected state.Hash) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

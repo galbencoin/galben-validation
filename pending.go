@@ -17,12 +17,16 @@ import (
 	"galben.org/node/internal/state"
 )
 
+// ErrCapacity reports that a local limit was reached, not an invalid block.
 var ErrCapacity = errors.New("local candidate queue limit reached")
 
+// producer identifies the only slot that an address has for a given parent.
 type producer struct {
 	parent  state.Hash
 	address identity.Address
 }
+
+// entry is a queued frame, either validated or waiting for context or time.
 type entry struct {
 	raw               []byte
 	hash              state.Hash
@@ -35,6 +39,9 @@ type entry struct {
 	local             bool
 	rank              chain.Rank
 }
+
+// reservation keeps the arrival order of an announced block while its body is
+// downloaded. Times other than activation are monotonic nanoseconds.
 type reservation struct {
 	hash                        state.Hash
 	work                        *big.Int
@@ -42,12 +49,21 @@ type reservation struct {
 	timeout                     uint64
 }
 
+// live reports whether the reservation is still within its deadline.
 func (r reservation) live(now uint64) bool {
 	return now >= r.received && now-r.received < r.timeout
 }
 
 // Pending keeps immutable wire frames, not unbounded provisional account trees.
 // Each queue belongs to one network. The clock returns current Unix seconds.
+//
+// The hooks protect, saveLocal, dropLocal and recoveryGuard are the ports
+// toward storage. The ledger installs them, and nil disables each one. The
+// elapsed clock is monotonic, so changes to the system time do not affect
+// deadlines. A ready entry has passed validation. A future entry waits for
+// its parent or for the local clock and has no claim to a producer slot. The
+// local fields cache a single validated transition, so that a block mined
+// here does not need to be validated twice.
 type Pending struct {
 	timeout       time.Duration
 	protect       func(state.Hash) (func(), error)
@@ -72,12 +88,16 @@ type Pending struct {
 	promoted      []state.Hash
 }
 
+// NewPending creates a queue with the default reconstruction timeout.
 func (v *Validator) NewPending(now func() uint64) *Pending {
 	return v.NewPendingWithTimeout(now, 0)
 }
 
+// ReconstructionTimeout returns how long a compact reservation lasts.
 func (q *Pending) ReconstructionTimeout() time.Duration { return q.timeout }
 
+// NewPendingWithTimeout creates a queue with an explicit timeout. Zero
+// selects the protocol default and a nil clock selects the system time.
 func (v *Validator) NewPendingWithTimeout(now func() uint64, timeout time.Duration) *Pending {
 	if timeout <= 0 {
 		timeout = p2p.BlockReconstructionTimeout * time.Second
@@ -96,6 +116,7 @@ func (v *Validator) NewPendingWithTimeout(now func() uint64, timeout time.Durati
 	}
 }
 
+// owner returns the slot that corresponds to a header.
 func owner(h *block.Header) producer {
 	return producer{h.PreviousBlockHash, identity.DeriveAddress(h.PublicKey)}
 }
@@ -109,6 +130,7 @@ func (q *Pending) Reserve(h block.Header, hash state.Hash) bool {
 // Arrival is captured before preliminary checks. Sequence is shared with Submit.
 type Arrival struct{ order, received uint64 }
 
+// Arrival takes the next position in the local arrival order.
 func (q *Pending) Arrival() Arrival {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -116,6 +138,8 @@ func (q *Pending) Arrival() Arrival {
 	return Arrival{q.seq, q.elapsed()}
 }
 
+// ReserveArrival reserves the slot of a producer with an arrival position
+// taken earlier. Each producer can reserve only once per parent.
 func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -123,6 +147,8 @@ func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) boo
 		return false
 	}
 	k := owner(&h)
+	// Expire old reservations first, so that they do not count toward the
+	// limit.
 	q.expire()
 	if _, active := q.reserved[k]; active || q.spent[k] || len(q.spent) >= 8*q.validator.limits.MaxPendingBlocks || q.ready[k] != nil || len(q.reserved) >= q.validator.limits.MaxPendingBlocks {
 		return false
@@ -141,6 +167,7 @@ func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) boo
 	return true
 }
 
+// expire removes the reservations past their deadline. It needs q.mu.
 func (q *Pending) expire() {
 	now := q.elapsed()
 	for k, r := range q.reserved {
@@ -150,6 +177,7 @@ func (q *Pending) expire() {
 	}
 }
 
+// Lifetimes of idle parents and deferred frames.
 const (
 	familyIdle      = 5 * time.Minute
 	contextLifetime = 15 * time.Minute
@@ -169,6 +197,7 @@ func (q *Pending) Sweep() {
 			q.used -= uint64(len(e.raw))
 		}
 	}
+	// Forget the parents that have no queued work and no recent activity.
 	for parent, last := range q.families {
 		if now-last >= uint64(familyIdle) && !q.hasParent(parent) && !q.hasReservation(parent) {
 			delete(q.families, parent)
@@ -181,6 +210,7 @@ func (q *Pending) Sweep() {
 	}
 }
 
+// Cancel removes a reservation after its reconstruction fails.
 func (q *Pending) Cancel(h block.Header, hash state.Hash) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -190,6 +220,7 @@ func (q *Pending) Cancel(h block.Header, hash state.Hash) {
 	}
 }
 
+// Stats returns the number of ready and deferred frames and their total size.
 func (q *Pending) Stats() (pending, future int, wireBytes uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -276,6 +307,7 @@ func (q *Pending) SetRecoveryGuard(guard func(parent, id state.Hash, through uin
 	q.recoveryGuard = guard
 }
 
+// hasReady reports whether a block is queued or already delivered.
 func (q *Pending) hasReady(id state.Hash) bool {
 	for _, e := range q.ready {
 		if e.hash == id {
@@ -353,6 +385,7 @@ func (q *Pending) admission(id state.Hash, size uint64, restored bool, rank *cha
 			used -= uint64(len(evict[0].raw))
 		}
 	}
+	// Enough space without touching any other entry.
 	if used <= available {
 		return evict, true
 	}
@@ -362,6 +395,8 @@ func (q *Pending) admission(id state.Hash, size uint64, restored bool, rank *cha
 			candidates = append(candidates, e)
 		}
 	}
+	// Evict the deferred frames furthest in the future first, then the weaker
+	// validated blocks.
 	slices.SortFunc(candidates, func(a, b *entry) int {
 		return cmp.Compare(b.activation, a.activation)
 	})
@@ -383,6 +418,9 @@ func (q *Pending) RestoreLocal(parent *state.View, raw []byte, order uint64) Res
 	return q.submit(parent, raw, true, order)
 }
 
+// submit is the common path for remote, local and restored blocks. It
+// validates without the lock, checks the queue again and then commits all
+// changes at once.
 func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored uint64) Result {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return failure(block.ErrFormat)
@@ -393,6 +431,7 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	}
 	hash := state.Hash(raw[:block.HashSize])
 	k := owner(&h)
+	// Discard known blocks before paying for the validation.
 	q.mu.Lock()
 	stored := q.ready[k]
 	_, seen := q.delivered[hash]
@@ -405,6 +444,8 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	owned := bytes.Clone(raw)
 	r := q.validator.ValidateBytes(parent, owned, q.now())
 	if r.Status == Invalid {
+		// Only an authenticated block can cancel the reservation of its
+		// producer.
 		if r.verified {
 			q.Cancel(h, hash)
 		}
@@ -413,6 +454,7 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	if r.Status == MissingContext {
 		return r
 	}
+	// The queue may have changed during validation, so repeat the checks.
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if _, seen := q.delivered[hash]; seen {
@@ -424,6 +466,7 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		if restored != 0 {
 			return r
 		}
+		// Local work cannot be ahead of the clock that produced it.
 		if local {
 			return failure(protocol.ErrBeforeParent)
 		}
@@ -458,9 +501,13 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	if order == 0 {
 		q.seq++
 		order = q.seq
+		// Use the position of the announcement instead of the end of the
+		// download.
 		if res, ok := q.reserved[k]; ok && res.hash == hash && res.live(q.elapsed()) {
 			order = res.order
 		}
+		// Save local work before publishing it, so that it survives a
+		// restart.
 		if local && q.saveLocal != nil {
 			var err error
 			order, err = q.saveLocal(hash, order, raw)
@@ -473,6 +520,8 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		}
 	}
 	q.seq = max(q.seq, order)
+	// Nothing can fail from here on. Apply the eviction and publish the
+	// entry.
 	delete(q.reserved, k)
 	for _, e := range evict {
 		if q.ready[e.owner] == e {
@@ -487,6 +536,8 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		delete(q.future, hash)
 		q.used -= uint64(len(old.raw))
 	}
+	// Siblings share the parent, so comparing the work of the block is
+	// enough.
 	work := new(big.Int).Sub(rank.Work, parent.Work())
 	q.ready[k] = &entry{raw: owned, hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work, releaseHistory: release, local: local, rank: rank}
 	// Share the single transition slot. Local work has priority and
@@ -505,6 +556,7 @@ func (q *Pending) RetryFuture(parent *state.View) []Result {
 		return []Result{failure(state.ErrContext)}
 	}
 	q.mu.Lock()
+	// Claim the due frames under the lock and validate them outside it.
 	now := q.now()
 	var due []*entry
 	for _, e := range q.future {
@@ -550,12 +602,15 @@ func (q *Pending) best(parent state.Hash, now uint64) *entry {
 	if best == nil {
 		return nil
 	}
+	// This candidate has already waited once for an earlier announcement.
 	if k, ok := q.waits[best.hash]; ok {
 		if r := q.reserved[k]; r.live(q.elapsed()) && r.activation <= now {
 			return nil
 		}
 		return best
 	}
+	// Look for an earlier announcement with the same work. If there is one,
+	// give it the chance to finish its reconstruction.
 	var first producer
 	var order uint64
 	for k, r := range q.reserved {
@@ -580,6 +635,7 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	e := q.best(parent.Tip(), q.now())
 	cached := q.local == e && q.localParent == parent
 	r := q.localResult
+	// Only one caller can hold the claim.
 	if e != nil && !e.claimed {
 		e.claimed = true
 	} else {
@@ -603,6 +659,8 @@ func (q *Pending) Take(parent *state.View) (Result, []byte, bool) {
 	return r, bytes.Clone(e.raw), true
 }
 
+// checkClaim decides what happens to a claimed entry after validation. It
+// returns true only if the entry is still the best eligible candidate.
 func (q *Pending) checkClaim(parent state.Hash, e *entry, r Result) (Result, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -646,6 +704,7 @@ func (q *Pending) Saved(id state.Hash) {
 	}
 }
 
+// remove deletes a ready entry and releases everything attached to it.
 func (q *Pending) remove(e *entry) {
 	if e.releaseHistory != nil {
 		e.releaseHistory()
@@ -663,10 +722,13 @@ func (q *Pending) Discard(id state.Hash) {
 	q.finish(id, false)
 }
 
+// Confirm removes a claimed candidate after it has been activated.
 func (q *Pending) Confirm(id state.Hash) {
 	q.finish(id, true)
 }
 
+// finish removes a claimed entry. A delivered hash is remembered so that
+// later copies are recognized as duplicates.
 func (q *Pending) finish(id state.Hash, delivered bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -724,12 +786,15 @@ func (q *Pending) Release(id state.Hash) {
 		}
 	}
 }
+
+// HasParent reports whether any queued frame depends on this parent.
 func (q *Pending) HasParent(id state.Hash) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.hasParent(id)
 }
 
+// hasParent is the version of HasParent for callers that hold q.mu.
 func (q *Pending) hasParent(id state.Hash) bool {
 	for k := range q.ready {
 		if k.parent == id {
@@ -769,6 +834,8 @@ func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp 
 	if len(q.future) >= l.MaxFutureBlocks || q.used > l.MaxPendingBlocksMemory || uint64(len(raw)) > l.MaxPendingBlocksMemory-q.used {
 		return Result{Status: ResourceLimit, Err: ErrCapacity}
 	}
+	// Frames without context keep their own lifetime. Frames ahead of the
+	// clock are accepted only if they can become valid before it ends.
 	lifetime := contextLifetime
 	if r.Status == PendingValidation {
 		now := q.now()
@@ -794,6 +861,7 @@ func (q *Pending) ReadyFrame(id state.Hash) []byte {
 	return nil
 }
 
+// ReadySize returns the frame size of a ready block, or zero if unknown.
 func (q *Pending) ReadySize(id state.Hash) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()

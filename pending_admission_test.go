@@ -1,3 +1,5 @@
+// Admission of deferred frames and reservations in the pending queue.
+
 package validation
 
 import (

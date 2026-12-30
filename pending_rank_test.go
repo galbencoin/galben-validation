@@ -1,3 +1,5 @@
+// Replacement of queued blocks by others with more work.
+
 package validation
 
 import (
