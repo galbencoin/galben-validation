@@ -61,7 +61,8 @@ func TestStandaloneTransactionResults(t *testing.T) {
 		{"nil transaction", p, nil, Invalid, transaction.ErrFormat},
 		{"withdrawal", p, wd, Valid, nil},
 		{"over reserve", p, f.withdrawal(0, 10, sender, "101"), Invalid, state.ErrReserve},
-		{"expired", p, f.withdrawal(0, 2017, sender, "1"), Invalid, transaction.ErrValidity},
+		{"not yet eligible", p, f.withdrawal(0, 2017, sender, "1"), Invalid, transaction.ErrValidity},
+		{"expired", p, f.withdrawal(0, 0, sender, "1"), Invalid, transaction.ErrValidity},
 		{"future", p, f.withdrawal(protocol.MaxFutureTimestamp+1, 10, sender, "1"), Invalid, transaction.ErrTimestamp},
 		{"reward", p, must(transaction.NewFeePayment(recipient(dest, "0"))), Invalid, transaction.ErrFormat},
 	} {
