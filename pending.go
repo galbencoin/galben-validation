@@ -33,6 +33,7 @@ type entry struct {
 	expires           uint64
 	releaseHistory    func()
 	local             bool
+	rank              chain.Rank
 }
 type reservation struct {
 	hash                        state.Hash
@@ -68,6 +69,7 @@ type Pending struct {
 	reserved      map[producer]reservation
 	waits         map[state.Hash]producer
 	delivered     map[state.Hash]state.Hash
+	promoted      []state.Hash
 }
 
 func (v *Validator) NewPending(now func() uint64) *Pending {
@@ -194,6 +196,48 @@ func (q *Pending) Stats() (pending, future int, wireBytes uint64) {
 	return len(q.ready), len(q.future), q.used
 }
 
+// CanReplace reports whether any validated block outranks the active tip. An
+// equal rank does not count, since the active tip keeps its position.
+func (q *Pending) CanReplace(tip chain.Rank) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range q.ready {
+		if chain.Better(e.rank, tip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Due reports whether a family has a block to activate or a deferred frame to
+// recheck. Other families do not need their parent view yet.
+func (q *Pending) Due(parent state.Hash) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := q.now()
+	for k, e := range q.ready {
+		if k.parent == parent && e.activation <= now {
+			return true
+		}
+	}
+	for _, e := range q.future {
+		if e.owner.parent == parent && protocol.WithinClockLimit(e.activation, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// Promoted returns the deferred frames accepted since the last call. They were
+// not relayed on arrival.
+func (q *Pending) Promoted() []state.Hash {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ids := q.promoted
+	q.promoted = nil
+	return ids
+}
+
 // SetHistoryProtector installs the storage hook before the queue is used.
 // The hook runs under the queue lock and must not call back into Pending.
 func (q *Pending) SetHistoryProtector(protect func(state.Hash) (func(), error)) {
@@ -262,17 +306,30 @@ func (q *Pending) ReconcileLocal(id state.Hash, order uint64) bool {
 func (q *Pending) CanRestoreLocal(id state.Hash, size uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	_, ok := q.admission(id, size, true)
+	_, ok := q.admission(id, size, true, nil)
 	return ok
+}
+
+// weaker lists the remote blocks that rank below a new one, worst first. Local
+// and claimed blocks are never displaced.
+func (q *Pending) weaker(rank chain.Rank) []*entry {
+	var list []*entry
+	for _, e := range q.ready {
+		if !e.local && !e.claimed && chain.Better(rank, e.rank) {
+			list = append(list, e)
+		}
+	}
+	slices.SortFunc(list, func(a, b *entry) int {
+		return cmp.Or(a.rank.Work.Cmp(b.rank.Work), cmp.Compare(a.rank.Height, b.rank.Height), cmp.Compare(b.order, a.order))
+	})
+	return list
 }
 
 // admission plans eviction under q.mu. Commit only after protection and
 // durable storage succeed. A promotion replaces its own frame for free.
-func (q *Pending) admission(id state.Hash, size uint64, restored bool) ([]*entry, bool) {
+// Without a rank, the new block cannot displace validated ones.
+func (q *Pending) admission(id state.Hash, size uint64, restored bool, rank *chain.Rank) ([]*entry, bool) {
 	l := q.validator.limits
-	if len(q.ready) >= l.MaxPendingBlocks {
-		return nil, false
-	}
 	limit := l.MaxPendingBlocksMemory
 	if size > limit && !restored {
 		return nil, false
@@ -283,8 +340,21 @@ func (q *Pending) admission(id state.Hash, size uint64, restored bool) ([]*entry
 	if old := q.future[id]; old != nil {
 		used -= uint64(len(old.raw))
 	}
+	var evict, weaker []*entry
+	if full := len(q.ready) >= l.MaxPendingBlocks; full || used > available {
+		if rank != nil {
+			weaker = q.weaker(*rank)
+		}
+		if full {
+			if len(weaker) == 0 {
+				return nil, false
+			}
+			evict, weaker = weaker[:1:1], weaker[1:]
+			used -= uint64(len(evict[0].raw))
+		}
+	}
 	if used <= available {
-		return nil, true
+		return evict, true
 	}
 	var candidates []*entry
 	for hash, e := range q.future {
@@ -295,10 +365,11 @@ func (q *Pending) admission(id state.Hash, size uint64, restored bool) ([]*entry
 	slices.SortFunc(candidates, func(a, b *entry) int {
 		return cmp.Compare(b.activation, a.activation)
 	})
-	for i, e := range candidates {
+	for _, e := range append(candidates, weaker...) {
+		evict = append(evict, e)
 		used -= uint64(len(e.raw))
 		if used <= available {
-			return candidates[:i+1], true
+			return evict, true
 		}
 	}
 	return nil, false
@@ -369,7 +440,8 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	if r.Status == PendingValidation {
 		return q.deferFrame(owned, k, hash, h.Timestamp, r)
 	}
-	evict, ok := q.admission(hash, size, restored != 0)
+	rank := chain.Rank{Work: r.View().Work(), Height: h.Height, Parent: k.parent}
+	evict, ok := q.admission(hash, size, restored != 0, &rank)
 	if !ok {
 		return full
 	}
@@ -403,6 +475,11 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 	q.seq = max(q.seq, order)
 	delete(q.reserved, k)
 	for _, e := range evict {
+		if q.ready[e.owner] == e {
+			// The block stays unknown, so another copy can be admitted later.
+			q.remove(e)
+			continue
+		}
 		delete(q.future, e.hash)
 		q.used -= uint64(len(e.raw))
 	}
@@ -410,8 +487,8 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		delete(q.future, hash)
 		q.used -= uint64(len(old.raw))
 	}
-	work := new(big.Int).Sub(r.View().Work(), parent.Work())
-	q.ready[k] = &entry{raw: owned, hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work, releaseHistory: release, local: local}
+	work := new(big.Int).Sub(rank.Work, parent.Work())
+	q.ready[k] = &entry{raw: owned, hash: hash, owner: k, order: order, activation: h.ActivationTimestamp, work: work, releaseHistory: release, local: local, rank: rank}
 	// Share the single transition slot. Local work has priority and
 	// deferred remote blocks never pin a parent while waiting for time.
 	if local || r.Status == Valid && (q.local == nil || !q.local.local) {
@@ -447,6 +524,11 @@ func (q *Pending) RetryFuture(parent *state.View) []Result {
 				delete(q.future, e.hash)
 				q.used -= uint64(len(e.raw))
 			}
+		}
+		if r.Status == Valid || r.Status == PendingActivation {
+			q.promoted = append(q.promoted, e.hash)
+			// The owner may never collect them. Keep the most recent ones.
+			q.promoted = q.promoted[max(0, len(q.promoted)-q.validator.limits.MaxFutureBlocks):]
 		}
 		q.mu.Unlock()
 		out = append(out, r)

@@ -49,9 +49,11 @@ Block validation checks the structure, parent, activity window, timing, prelimin
 
 `Pending` keeps validated blocks until activation. It admits one candidate per producer and parent. Among eligible siblings it selects the one with the most work, then the earliest arrival.
 
-`Reserve` keeps the arrival position of a compact announcement while the block is reconstructed. A reservation lasts 30 seconds by default and later announcements do not extend it. Frames that wait for context or for the local clock expire after 15 minutes.
+When a limit is reached, a new block displaces waiting remote blocks that rank below it by accumulated work and then height. Local blocks and blocks claimed by `Take` are never displaced. If this does not free enough space, the new block receives `ResourceLimit`. `CanReplace` reports whether any waiting block ranks above a tip.
 
-`Take` claims an eligible candidate and rechecks its context. Finish each claim with `Confirm`, `Discard` or `Release`. Call `Sweep` periodically to remove expired entries.
+`Reserve` keeps the arrival position of a compact announcement while the block is reconstructed. A reservation lasts 30 seconds by default and later announcements do not extend it. Frames that wait for context or for the local clock expire after 15 minutes. `RetryFuture` validates the frames that the local clock now accepts, and `Promoted` returns their hashes once.
+
+`Due` reports whether a parent has an eligible candidate, without its context. `Take` claims it and rechecks its context. Finish each claim with `Confirm`, `Discard` or `Release`. Call `Sweep` periodically to remove expired entries.
 
 ## Active state
 
