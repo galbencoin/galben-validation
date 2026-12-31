@@ -16,6 +16,16 @@ import (
 	"galben.org/node/internal/transaction"
 )
 
+// NewPending creates a queue with the default reconstruction timeout.
+func (v *Validator) NewPending(now func() uint64) *Pending {
+	return v.NewPendingWithTimeout(now, 0)
+}
+
+// Reserve reserves a slot with the next arrival position.
+func (q *Pending) Reserve(h block.Header, hash state.Hash) bool {
+	return q.ReserveArrival(h, hash, q.Arrival())
+}
+
 func TestPendingAndReservation(t *testing.T) {
 	f := setup()
 	p := f.initial

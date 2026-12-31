@@ -88,11 +88,6 @@ type Pending struct {
 	promoted      []state.Hash
 }
 
-// NewPending creates a queue with the default reconstruction timeout.
-func (v *Validator) NewPending(now func() uint64) *Pending {
-	return v.NewPendingWithTimeout(now, 0)
-}
-
 // ReconstructionTimeout returns how long a compact reservation lasts.
 func (q *Pending) ReconstructionTimeout() time.Duration { return q.timeout }
 
@@ -121,12 +116,6 @@ func owner(h *block.Header) producer {
 	return producer{h.PreviousBlockHash, identity.DeriveAddress(h.PublicKey)}
 }
 
-// Reserve is called after the compact announcement passes preliminary checks.
-// Closed reservations remain as tombstones until the parent is retired.
-func (q *Pending) Reserve(h block.Header, hash state.Hash) bool {
-	return q.ReserveArrival(h, hash, q.Arrival())
-}
-
 // Arrival is captured before preliminary checks. Sequence is shared with Submit.
 type Arrival struct{ order, received uint64 }
 
@@ -139,7 +128,9 @@ func (q *Pending) Arrival() Arrival {
 }
 
 // ReserveArrival reserves the slot of a producer with an arrival position
-// taken earlier. Each producer can reserve only once per parent.
+// taken earlier. It is called after the compact announcement passes preliminary
+// checks. Each producer can reserve only once per parent, and closed
+// reservations remain as tombstones until the parent is retired.
 func (q *Pending) ReserveArrival(h block.Header, hash state.Hash, a Arrival) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()

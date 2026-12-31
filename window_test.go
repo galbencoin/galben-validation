@@ -8,6 +8,7 @@ import (
 	"galben.org/node/internal/block"
 
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/state"
 	"galben.org/node/internal/transaction"
 )
 
@@ -17,12 +18,12 @@ func TestFullFeeWindow(t *testing.T) {
 		t.Skip("long chain")
 	}
 	f := setup()
-	a := must(NewActive(f.initial))
+	p := f.initial
 	address := identity.DeriveAddress(f.key.PublicKey())
 	f.reward = address
 	var firstHash [64]byte
+	var retained *state.View
 	for h := uint64(1); h <= 2017; h++ {
-		p := a.Snapshot()
 		var extra []transaction.Transaction
 		if h == 1 {
 			extra = append(extra, f.withdrawal(0, 2016, address, "1"))
@@ -46,29 +47,24 @@ func TestFullFeeWindow(t *testing.T) {
 			t.Fatal("median discount")
 		}
 		r := f.v.ValidateBlock(p, b, h*block.MinimumBlockInterval)
-		if r.Status != Valid || a.ApplyBlock(r, h*block.MinimumBlockInterval) != nil {
+		if r.Status != Valid {
 			t.Fatal(h, r)
 		}
-		if h > 10 {
-			a.DropUndoThrough(h - 10)
+		p = r.View()
+		if h == 2015 {
+			retained = p
 		}
-		if _, ok := a.Snapshot().WithdrawalHistory(address); ok != (h < 2016) {
+		if _, ok := p.WithdrawalHistory(address); ok != (h < 2016) {
 			t.Fatal("history expiry", h)
 		}
 	}
-	if _, ok := a.Header(firstHash); !ok {
+	if _, ok := p.Header(1); !ok {
 		t.Fatal("missing full header")
 	}
-	if err := a.Snapshot().Audit(); err != nil {
+	if err := p.Audit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.RevertBlock(a.Snapshot().Tip()); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.RevertBlock(a.Snapshot().Tip()); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := a.Snapshot().WithdrawalHistory(address); !ok {
-		t.Fatal("expired history not restored")
+	if _, ok := retained.WithdrawalHistory(address); !ok {
+		t.Fatal("later block changed an earlier view")
 	}
 }

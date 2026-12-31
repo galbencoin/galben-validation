@@ -74,7 +74,7 @@ func (f fixture) candidate(p *state.View, extra ...transaction.Transaction) *blo
 	height := p.Height() + 1
 	prev, _ := p.Header(p.Height())
 	pk := f.key.PublicKey()
-	proof := must(asr.Generate(f.id, pk, height, p.Tip(), must(p.Ancestors())))
+	proof := must(asr.WindowSize(asr.N).Generate(f.id, pk, height, p.Tip(), must(p.Ancestors())))
 	fees := must(transaction.TotalFees(extra))
 	subsidy := must(monetary.BlockSubsidy(height, must(p.FeeHistory())))
 	pay := f.reward
@@ -97,9 +97,8 @@ func (f fixture) withdrawal(ts, until uint64, a identity.Address, n string) *tra
 	return must(transaction.NewGenesisWithdrawal(ts, until, f.source, recipient(a, n)))
 }
 
-func TestStateReversalAndAtomicity(t *testing.T) {
+func TestBranchIsolationAndAtomicity(t *testing.T) {
 	f := setup()
-	a := must(NewActive(f.initial))
 	sender := identity.DeriveAddress(f.key.PublicKey())
 	dest := identity.Address{2}
 	wd := f.withdrawal(0, 3, sender, "0.1")
@@ -116,16 +115,10 @@ func TestStateReversalAndAtomicity(t *testing.T) {
 		t.Fatal("missing parent")
 	}
 	r := f.v.ValidateBlock(f.initial, b, block.MinimumBlockInterval-1)
-	if r.Status != PendingActivation || a.ApplyBlock(r, block.MinimumBlockInterval-1) == nil {
+	if r.Status != PendingActivation {
 		t.Fatal(r)
 	}
-	if err := a.ApplyBlock(r, block.MinimumBlockInterval); err != nil {
-		t.Fatal(err)
-	}
-	p := a.Snapshot()
-	if a.ApplyBlock(r, block.MinimumBlockInterval) == nil {
-		t.Fatal("duplicate apply")
-	}
+	p := r.View()
 	if p.Balance(dest) != amount("0.0999") || p.Balance(sender) != amount("0") {
 		t.Fatal("joint debit")
 	}
@@ -166,29 +159,20 @@ func TestStateReversalAndAtomicity(t *testing.T) {
 	}
 	next := f.candidate(p)
 	ok := f.v.ValidateBytes(p, must(next.MarshalBinary()), 2*block.MinimumBlockInterval)
-	if ok.Status != Valid || a.ApplyBlock(ok, 2*block.MinimumBlockInterval) != nil {
+	if ok.Status != Valid {
 		t.Fatal(ok)
 	}
-	if a.Snapshot().Balance(identity.Address{99}) != amount("10.0001") {
+	if ok.View().Balance(identity.Address{99}) != amount("10.0001") {
 		t.Fatal("maturity")
 	}
-	if a.RevertBlock(next.Hash) != nil || a.Snapshot() != p {
-		t.Fatal("undo")
+	alt := f.v.ValidateBlock(p, f.candidate(p, f.withdrawal(3, 5, dest, "0.02")), 2*block.MinimumBlockInterval)
+	if alt.Status != Valid {
+		t.Fatal(alt)
 	}
-	if _, ok := a.Header(next.Hash); !ok {
-		t.Fatal("lost complete header")
-	}
-	alt := f.candidate(p, f.withdrawal(3, 5, dest, "0.02"))
-	if err := a.ApplyBlock(f.v.ValidateBlock(p, alt, 2*block.MinimumBlockInterval), 2*block.MinimumBlockInterval); err != nil {
-		t.Fatal(err)
-	}
-	if a.Snapshot().Balance(dest) != amount("0.1199") || ok.View().Balance(dest) != amount("0.0999") {
+	if alt.View().Balance(dest) != amount("0.1199") || ok.View().Balance(dest) != amount("0.0999") || p.Balance(dest) != amount("0.0999") {
 		t.Fatal("branch isolation")
 	}
-	if a.RevertBlock(alt.Hash) != nil || a.RevertBlock(b.Hash) != nil || a.Snapshot() != f.initial {
-		t.Fatal("genesis restoration")
-	}
-	if a.Snapshot().Audit() != nil {
+	if p.Audit() != nil || f.initial.Audit() != nil {
 		t.Fatal("audit")
 	}
 }
@@ -197,20 +181,19 @@ func TestStakeFundingAndMaturity(t *testing.T) {
 	f := setup()
 	staker := must(identity.GenerateKey())
 	address := identity.DeriveAddress(staker.PublicKey())
-	a := must(NewActive(f.initial))
+	p := f.initial
 	for h := uint64(1); h <= 10; h++ {
-		p := a.Snapshot()
 		var extra []transaction.Transaction
 		if h <= 6 {
 			extra = append(extra, must(transaction.NewGenesisWithdrawal((h-1)*block.MinimumBlockInterval, h, f.sources[h-1], recipient(address, "1"))))
 		}
 		b := f.candidate(p, extra...)
 		r := f.v.ValidateBlock(p, b, block.MinimumBlockInterval*h)
-		if r.Status != Valid || a.ApplyBlock(r, block.MinimumBlockInterval*h) != nil {
+		if r.Status != Valid {
 			t.Fatal(h, r)
 		}
+		p = r.View()
 	}
-	p := a.Snapshot()
 	if _, ok := p.WithdrawalHistory(address); ok {
 		t.Fatal("withdrawal should expire")
 	}
@@ -238,10 +221,10 @@ func TestStakeFundingAndMaturity(t *testing.T) {
 	}
 	b := f.candidate(p, stake("2"), stake("3"))
 	r := f.v.ValidateBlock(p, b, 11*block.MinimumBlockInterval)
-	if r.Status != Valid || a.ApplyBlock(r, 11*block.MinimumBlockInterval) != nil {
+	if r.Status != Valid {
 		t.Fatal(r)
 	}
-	p = a.Snapshot()
+	p = r.View()
 	if p.Account(address).LockedBalance != amount("5") || p.Balance(address) != amount("0.99999998") || p.Audit() != nil {
 		t.Fatal("stake aggregation")
 	}
@@ -249,13 +232,6 @@ func TestStakeFundingAndMaturity(t *testing.T) {
 	r = f.v.ValidateBlock(p, b, 12*block.MinimumBlockInterval)
 	if r.Status != Valid || r.View().Balance(address) != amount("0.99999997") || r.View().Audit() != nil {
 		t.Fatal(r)
-	}
-	a.DropUndoThrough(11)
-	if a.RevertBlock(p.Tip()) != state.ErrContext {
-		t.Fatal("missing undo")
-	}
-	if _, ok := a.Header(p.Tip()); !ok {
-		t.Fatal("pruned header")
 	}
 }
 
@@ -292,27 +268,19 @@ func TestInvalidCommitmentsAndSignatures(t *testing.T) {
 
 func TestConcurrentCandidates(t *testing.T) {
 	f := setup()
-	a := must(NewActive(f.initial))
 	b := f.candidate(f.initial)
 	var wg sync.WaitGroup
-	wins := make(chan bool, 8)
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			r := f.v.ValidateBlock(f.initial, b, block.MinimumBlockInterval)
-			if r.Status != Valid {
+			if r.Status != Valid || r.View().Tip() != b.Hash {
 				t.Error(r)
-			}
-			if a.ApplyBlock(r, block.MinimumBlockInterval) == nil {
-				wins <- true
 			}
 		}()
 	}
 	wg.Wait()
-	if len(wins) != 1 {
-		t.Fatal(len(wins))
-	}
 }
 
 func TestBlockRejections(t *testing.T) {

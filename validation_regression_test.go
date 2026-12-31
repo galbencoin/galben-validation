@@ -110,49 +110,6 @@ func TestStandaloneTransactionResults(t *testing.T) {
 	}
 }
 
-func TestActiveGuards(t *testing.T) {
-	f := setup()
-	p := f.initial
-	if a, err := NewActive(nil); a != nil || !errors.Is(err, state.ErrContext) {
-		t.Fatal(a, err)
-	}
-	a := must(NewActive(p))
-	if h, ok := a.Header(p.Tip()); !ok || h.Height != 0 {
-		t.Fatal("genesis header unavailable")
-	}
-	if _, ok := a.Header(state.Hash{}); ok {
-		t.Fatal("unknown header")
-	}
-	if err := a.RevertBlock(p.Tip()); !errors.Is(err, state.ErrParent) {
-		t.Fatal(err)
-	}
-	b := f.candidate(p)
-	r := f.v.ValidateBlock(p, b, block.MinimumBlockInterval)
-	if r.Status != Valid || r.View() == nil {
-		t.Fatal(r)
-	}
-	if next, err := NewActive(r.View()); next != nil || !errors.Is(err, state.ErrContext) {
-		t.Fatal(next, err)
-	}
-	for _, invalid := range []Result{{}, failure(state.ErrContext)} {
-		if err := a.ApplyBlock(invalid, block.MinimumBlockInterval); !errors.Is(err, ErrNotActive) || a.Snapshot() != p {
-			t.Fatal(err)
-		}
-	}
-	if err := a.ApplyBlock(r, block.MinimumBlockInterval-1); !errors.Is(err, ErrNotActive) || a.Snapshot() != p {
-		t.Fatal(err)
-	}
-	if err := a.ApplyBlock(r, block.MinimumBlockInterval); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.RevertBlock(p.Tip()); !errors.Is(err, state.ErrParent) || a.Snapshot() != r.View() {
-		t.Fatal(err)
-	}
-	if err := a.RevertBlock(b.Hash); err != nil || a.Snapshot() != p {
-		t.Fatal(err)
-	}
-}
-
 func TestMalformedBlockAdmission(t *testing.T) {
 	f := setup()
 	p := f.initial

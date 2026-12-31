@@ -8,7 +8,6 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 - Full block and standalone transaction validation
 - Pending and future block processing
-- Active state application and rollback
 
 ## Validator
 
@@ -51,13 +50,9 @@ Block validation checks the structure, parent, activity window, timing, prelimin
 
 When a limit is reached, a new block displaces waiting remote blocks that rank below it by accumulated work and then height. Local blocks and blocks claimed by `Take` are never displaced. If this does not free enough space, the new block receives `ResourceLimit`. `CanReplace` reports whether any waiting block ranks above a tip.
 
-`Reserve` keeps the arrival position of a compact announcement while the block is reconstructed. A reservation lasts 30 seconds by default and later announcements do not extend it. Frames that wait for context or for the local clock expire after 15 minutes. `RetryFuture` validates the frames that the local clock now accepts, and `Promoted` returns their hashes once.
+`ReserveArrival` keeps the arrival position of a compact announcement while the block is reconstructed. A reservation lasts 30 seconds by default and later announcements do not extend it. Frames that wait for context or for the local clock expire after 15 minutes. `RetryFuture` validates the frames that the local clock now accepts, and `Promoted` returns their hashes once.
 
 `Due` reports whether a parent has an eligible candidate, without its context. `Take` claims it and rechecks its context. Finish each claim with `Confirm`, `Discard` or `Release`. Call `Sweep` periodically to remove expired entries.
-
-## Active state
-
-`Active` publishes one view at a time in memory. `ApplyBlock` requires a result based on the current view and a reached activation time. `RevertBlock` restores the previous view while its undo data is retained. The node uses `galben-ledger` for durable activation instead.
 
 ## Flow
 
@@ -81,7 +76,7 @@ activation time reached
 
 | Port | Installed with | Purpose |
 | --- | --- | --- |
-| `now func() uint64` | `NewPending` | Local clock in Unix seconds |
+| `now func() uint64` | `NewPendingWithTimeout` | Local clock in Unix seconds |
 | `protect` | `SetHistoryProtector` | Prevents pruning of the history that a queued block needs |
 | `save`, `drop` | `SetLocalStore` | Durable journal of blocks mined by this node |
 | `guard` | `SetRecoveryGuard` | Keeps space for local blocks recovered after a restart |
@@ -92,7 +87,6 @@ The hooks run under the queue lock and must not call back into `Pending`.
 | --- | --- |
 | `galben-ledger` | `Validator` and `Pending` for every candidate block |
 | `galben-mempool` | `CheckStandalone`, `CheckTransfer`, `CheckWithdrawal` and `Validator` |
-| `galben-mining` | `Validator`, to check a mined block before submitting it |
 | `galben-storage-disk` | `Validator`, in `Frame.Validate`, to check a decoded frame without decoding it again |
 | `galben-config` | `Limits` and `DefaultLimits` |
 
