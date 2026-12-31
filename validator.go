@@ -132,57 +132,62 @@ func rulesForParent(parent *state.View) block.Rules {
 }
 
 // checkFrame verifies commitments without consulting parent state.
-func checkFrame(b *block.Block, cfg protocol.NetworkConfig) error {
+func checkFrame(c block.Checked, cfg protocol.NetworkConfig) error {
+	b := c.Block()
 	if b.Header.Height == 0 {
 		return block.ErrFormat
 	}
 	if err := b.CheckPreliminaryPoW(cfg.Consensus); err != nil {
 		return err
 	}
-	return b.VerifyWithRules(cfg.ChainID, block.RulesFor(cfg))
+	return c.Verify(cfg.ChainID)
 }
 
 // checkDeferred authenticates a frame whose parent is not available yet.
 func (v *Validator) checkDeferred(cfg protocol.NetworkConfig, raw []byte) (block.Header, error) {
 	v.slots <- struct{}{}
 	defer func() { <-v.slots }()
-	var b block.Block
-	if err := b.UnmarshalWithRules(raw, block.RulesFor(cfg)); err != nil {
+	c, err := block.Decode(raw, block.RulesFor(cfg))
+	if err != nil {
 		return block.Header{}, err
 	}
-	return b.Header, checkFrame(&b, cfg)
+	return c.Block().Header, checkFrame(c, cfg)
 }
 
 // ValidateBytes gates deserialization as well as validation.
 func (v *Validator) ValidateBytes(parent *state.View, raw []byte, now uint64) Result {
 	v.slots <- struct{}{}
 	defer func() { <-v.slots }()
-	var b block.Block
-	if err := b.UnmarshalWithRules(raw, rulesForParent(parent)); err != nil {
+	c, err := block.Decode(raw, rulesForParent(parent))
+	if err != nil {
 		return failure(err)
 	}
-	return v.validate(parent, &b, now)
+	return v.validate(parent, c, now)
 }
 
 // ValidateBlock requires that the caller not mutate b during the call.
 func (v *Validator) ValidateBlock(parent *state.View, b *block.Block, now uint64) Result {
 	v.slots <- struct{}{}
 	defer func() { <-v.slots }()
-	return v.validate(parent, b, now)
-}
-
-// validate runs the checks that do not need the state first, ordered by cost,
-// and leaves the transition for the end.
-func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Result {
 	if b == nil || b.Header.Version != block.Version || b.Header.Height == 0 {
 		return failure(block.ErrFormat)
 	}
-	rules := rulesForParent(parent)
-	if err := b.CheckBodyWithRules(rules); err != nil {
+	c, err := b.Check(rulesForParent(parent))
+	if err != nil {
 		return failure(err)
 	}
+	return v.validate(parent, c, now)
+}
+
+// validate runs the checks that do not need the state first, ordered by cost,
+// and leaves the transition for the end. The body was checked with the rules of
+// the parent.
+func (v *Validator) validate(parent *state.View, c block.Checked, now uint64) Result {
+	rules, h := c.Rules(), &c.Block().Header
+	if h.Height == 0 {
+		return failure(block.ErrFormat)
+	}
 	// The candidate must extend exactly this parent.
-	h := &b.Header
 	if parent == nil || h.PreviousBlockHash != parent.Tip() {
 		return failure(state.ErrContext)
 	}
@@ -208,13 +213,13 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 		return failure(err)
 	}
 	// Check hash, preliminary work, producer signature and Merkle root.
-	if err := checkFrame(b, parent.Config()); err != nil {
+	if err := checkFrame(c, parent.Config()); err != nil {
 		return failure(err)
 	}
 	if timing == protocol.PendingValidation {
 		return Result{Status: PendingValidation, verified: true}
 	}
-	r := v.validateTransition(parent, b, branch, timing)
+	r := v.validateTransition(parent, c, branch, timing)
 	r.verified = true
 	return r
 }
@@ -222,9 +227,8 @@ func (v *Validator) validate(parent *state.View, b *block.Block, now uint64) Res
 // validateTransition checks everything that depends on account state. The
 // exact target needs the real fees, so the final proof of work is checked
 // here.
-func (v *Validator) validateTransition(parent *state.View, b *block.Block, branch []asr.Ancestor, timing protocol.TimeStatus) Result {
-	cfg := parent.Config()
-	rules := block.RulesFor(cfg)
+func (v *Validator) validateTransition(parent *state.View, c block.Checked, branch []asr.Ancestor, timing protocol.TimeStatus) Result {
+	cfg, b := parent.Config(), c.Block()
 	h := &b.Header
 	ctx := h.Context(cfg.ChainID)
 	// Two transactions in the block cannot share an identifier.
@@ -242,7 +246,7 @@ func (v *Validator) validateTransition(parent *state.View, b *block.Block, branc
 	if err := v.verifyAll(&ctx, b.Body); err != nil {
 		return failure(err)
 	}
-	t, err := parent.Prepare(b)
+	t, err := parent.PrepareChecked(c)
 	if err != nil {
 		return failure(err)
 	}
@@ -256,7 +260,7 @@ func (v *Validator) validateTransition(parent *state.View, b *block.Block, branc
 		return failure(err)
 	}
 	proof := asr.Proof{FirstBlockHash: h.FirstBlockHash, ActivityProof: h.ActivityProof}
-	if err := proof.VerifyWindow(asr.WindowSize(rules.ASRWindow), cfg.ChainID, h.PublicKey, h.Height, h.PreviousBlockHash, branch); err != nil {
+	if err := proof.VerifyWindow(asr.WindowSize(c.Rules().ASRWindow), cfg.ChainID, h.PublicKey, h.Height, h.PreviousBlockHash, branch); err != nil {
 		return failure(err)
 	}
 	changes, err := t.Finish()

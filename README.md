@@ -19,7 +19,7 @@ Create a `Validator` with `New` and a set of `Limits`. It checks candidates agai
 | `ValidateBlock` | Validates a decoded block. Do not modify it during the call. |
 | `ValidateTransaction` | Validates an individual transaction for the next height without reserving funds |
 
-Block validation checks the structure, parent, activity window, timing, preliminary proof of work, commitments and signatures first. Then it evaluates the state transition, stake, rewards, final proof of work and activity proof.
+Block validation checks the structure, parent, activity window, timing, preliminary proof of work, commitments and signatures first. Then it evaluates the state transition, stake, rewards, final proof of work and activity proof. The body is checked only once, and the later steps receive it as a `block.Checked`.
 
 `DefaultLimits` returns these values:
 
