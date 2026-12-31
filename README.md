@@ -80,6 +80,7 @@ activation time reached
 | `protect` | `SetHistoryProtector` | Prevents pruning of the history that a queued block needs |
 | `save`, `drop` | `SetLocalStore` | Durable journal of blocks mined by this node |
 | `guard` | `SetRecoveryGuard` | Keeps space for local blocks recovered after a restart |
+| `*slog.Logger` | `NewWithLogger` | Optional `[validation]` messages about each block and the queue. `Cause` names an error without its text. |
 
 The hooks run under the queue lock and must not call back into `Pending`.
 

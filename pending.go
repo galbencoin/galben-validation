@@ -164,6 +164,7 @@ func (q *Pending) expire() {
 	for k, r := range q.reserved {
 		if !r.live(now) {
 			delete(q.reserved, k)
+			q.validator.log().Debug("[validation] Block reservation expired", "block_id", hashValue(r.hash), "timeout", q.timeout)
 		}
 	}
 }
@@ -186,6 +187,7 @@ func (q *Pending) Sweep() {
 		if !e.claimed && e.expires != 0 && now >= e.expires {
 			delete(q.future, id)
 			q.used -= uint64(len(e.raw))
+			q.logEntry("[validation] Deferred block expired", e)
 		}
 	}
 	// Forget the parents that have no queued work and no recent activity.
@@ -518,10 +520,12 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		if q.ready[e.owner] == e {
 			// The block stays unknown, so another copy can be admitted later.
 			q.remove(e)
+			q.logEntry("[validation] Queued block evicted", e)
 			continue
 		}
 		delete(q.future, e.hash)
 		q.used -= uint64(len(e.raw))
+		q.logEntry("[validation] Deferred block evicted", e)
 	}
 	if old := q.future[hash]; old != nil {
 		delete(q.future, hash)
@@ -537,6 +541,7 @@ func (q *Pending) submit(parent *state.View, raw []byte, local bool, restored ui
 		q.local, q.localParent, q.localResult = q.ready[k], parent, r
 	}
 	q.used += size
+	q.logEntry("[validation] Block queued for activation", q.ready[k])
 	// Activation is mediated by Take, which rechecks the context.
 	return Result{Status: r.Status}
 }
@@ -837,6 +842,7 @@ func (q *Pending) deferFrame(raw []byte, k producer, hash state.Hash, timestamp 
 	}
 	q.future[hash] = &entry{raw: raw, owner: k, hash: hash, activation: timestamp, expires: q.elapsed() + uint64(lifetime)}
 	q.used += uint64(len(raw))
+	q.logEntry("[validation] Block deferred", q.future[hash])
 	return r
 }
 

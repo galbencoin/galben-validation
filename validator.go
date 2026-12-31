@@ -5,10 +5,12 @@ package validation
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
@@ -76,6 +78,7 @@ func DefaultLimits() Limits { return Limits{2, runtime.GOMAXPROCS(0), 128, 128, 
 type Validator struct {
 	limits                Limits
 	slots, signatureSlots chan struct{}
+	logger                *slog.Logger
 }
 
 // New creates a validator. All limits must be positive.
@@ -83,7 +86,7 @@ func New(l Limits) (*Validator, error) {
 	if l.MaxConcurrentBlockValidations < 1 || l.MaxSignatureWorkers < 1 || l.MaxPendingBlocks < 1 || l.MaxFutureBlocks < 1 || l.MaxPendingBlocksMemory == 0 {
 		return nil, errors.New("invalid validation limits")
 	}
-	return &Validator{l, make(chan struct{}, l.MaxConcurrentBlockValidations), make(chan struct{}, l.MaxSignatureWorkers)}, nil
+	return &Validator{limits: l, slots: make(chan struct{}, l.MaxConcurrentBlockValidations), signatureSlots: make(chan struct{}, l.MaxSignatureWorkers)}, nil
 }
 
 // CheckStandalone checks the next height and transaction rules without
@@ -182,7 +185,9 @@ func (v *Validator) ValidateBlock(parent *state.View, b *block.Block, now uint64
 // validate runs the checks that do not need the state first, ordered by cost,
 // and leaves the transition for the end. The body was checked with the rules of
 // the parent.
-func (v *Validator) validate(parent *state.View, c block.Checked, now uint64) Result {
+func (v *Validator) validate(parent *state.View, c block.Checked, now uint64) (result Result) {
+	start := time.Now()
+	defer func() { v.logBlock(c.Block(), result, time.Since(start)) }()
 	rules, h := c.Rules(), &c.Block().Header
 	if h.Height == 0 {
 		return failure(block.ErrFormat)
